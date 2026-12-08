@@ -11,6 +11,10 @@ inputs:
   toolchain:
     description: "msvc 或 mingw；msvc 时初始化 VS 2026 x64 环境"
     required: true
+  webview2_sdk_version:
+    description: "Microsoft.Web.WebView2 nuget 版本；仅 msvc 使用（QtWebView 的 Windows 后端依赖它）"
+    required: false
+    default: "1.0.4370.26"
 
 runs:
   using: composite
@@ -129,6 +133,33 @@ runs:
         $env:CXX = 'cl'
         "CC=cl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
         "CXX=cl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+    # QtWebView 的 Windows 后端由 qt_find_package(WebView2) 决定，只认
+    # $WEBVIEW2_SDK_ROOT/build/native/include/WebView2.h 与
+    # build/native/x64/WebView2LoaderStatic.lib 这两个路径；官方 nuget 包解压后结构正好匹配。
+    # 缺它时 qtwebview-config.h 里 webview2_plugin 为 -1，QWebView 在 Windows 上没有任何可用后端。
+    - name: Install WebView2 SDK (QtWebView Windows backend)
+      if: inputs.toolchain == 'msvc'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $ver = '${{ inputs.webview2_sdk_version }}'
+        $root = Join-Path $env:TOOLS_DIR 'webview2'
+        $header = Join-Path $root 'build\native\include\WebView2.h'
+        $lib = Join-Path $root 'build\native\x64\WebView2LoaderStatic.lib'
+        if (-not (Test-Path $header) -or -not (Test-Path $lib)) {
+          $pkg = Join-Path $env:TEMP "webview2-$ver.zip"
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$ver/microsoft.web.webview2.$ver.nupkg"
+          Write-Output "下载 WebView2 SDK $ver"
+          curl.exe -L --fail --retry 5 --retry-delay 10 --max-time 600 -o $pkg $url
+          if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0; throw "WebView2 SDK 下载失败: $url" }
+          Expand-Archive -Path $pkg -DestinationPath $root -Force
+          Remove-Item $pkg -Force -ErrorAction SilentlyContinue
+        }
+        if (-not (Test-Path $header)) { throw "WebView2 SDK 缺少 WebView2.h: $header" }
+        if (-not (Test-Path $lib)) { throw "WebView2 SDK 缺少 WebView2LoaderStatic.lib: $lib" }
+        "WEBVIEW2_SDK_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        Write-Output "WebView2 SDK: $root"
 
     - name: Fetch and extract Qt sources
       shell: pwsh

@@ -27,6 +27,7 @@
 | MinGW-w64 | 15.1.0（posix-seh, msvcrt, rt_v12） | Android 侧作为 host 工具链；桌面侧为 `qt6-mingw1510_64` |
 | Python / Perl | 3.11.9 / Strawberry 5.42.2.1 | 官方列 3.8.1 / 5.32.0.1，均已无可用便携资产 |
 | OpenSSL | 3.5.4（仅头文件） | runtime SSL，不编译、不分发库 |
+| WebView2 SDK | 1.0.4370.26 | 仅 MSVC 目标；QtWebView 的 Windows 后端，解压 nuget 包即用 |
 
 官方文档的 Android 构建页写 MinGW-w64 **13.1**，版本页写 **15.1.0**；本仓库以版本页为准（与 Qt 6.12 官方 Windows 构建一致）。文档同时明确 “Qt for Android does not support building from source with MSVC”，所以 host 工具链只能用 MinGW，target 一律用 NDK clang。
 
@@ -124,7 +125,7 @@ qtquick3d qtquick3dphysics qtquicktimeline qtopcua qtlottie qtcanvaspainter
 | `build_all` | `false` | `true` 时构建全部 4 个组合（`fail-fast: false`）；推 `qt-desktop-*` tag 时自动全量 |
 | `target` | `qt6-mingw1510_64` | 单个组合；`build_all=true` 时忽略 |
 | `linkage` | `shared-debug-and-release` | Qt5 用 `-shared -debug-and-release`；Qt6 拆成 Debug/Release 两个并行 job；`static-release` 走单 job |
-| `skip_modules` | 见下 | 仅 Qt6 生效；默认值沿用 Android 的调优集合，**保留 QtWebEngine** |
+| `skip_modules` | 见下 | 仅 Qt6 生效；默认值沿用 Android 的调优集合。注意 6.12.1 官方未发布 qtwebengine 源码包，该模块实际不会参与构建 |
 | `make_examples_tests` | `false` | 默认加 `-nomake examples -nomake tests` |
 
 ```text
@@ -138,7 +139,7 @@ qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoa
 
 `prepare`（ubuntu-latest）算出矩阵，然后：
 
-- **Qt6 shared**：`build-qt6-config` 对每个 Qt6 目标生成 Debug / Release 两个 job，**并行**在各自 runner 上跑：复合 action `.github/actions/setup-qt-toolchain` 装工具链 → `configure -debug` 或 `-release`（单配置）→ build → `cmake --install` 到 `D:\qt-desktop\install\<compiler>` → `scripts/verify-pe-reloc.ps1` 断言 → 存缓存 `qt-desktop-prefix-<ver>-<compiler>-<config>-<sha>-v2`。随后 `package-qt6` 把两份缓存还原到同一前缀，校验 `Qt6Core.dll` / `Qt6Cored.dll` 双存在，写 `qt.conf` 与合并的 `BUILD-INFO.txt`，7z `-mx=5` 打包。
+- **Qt6 shared**：`build-qt6-config` 对每个 Qt6 目标生成 Debug / Release 两个 job，**并行**在各自 runner 上跑：复合 action `.github/actions/setup-qt-toolchain` 装工具链（MSVC 目标额外装 WebView2 SDK）→ `configure -debug` 或 `-release`（单配置）→ build → `cmake --install` 到 `D:\qt-desktop\install\<compiler>` → `scripts/verify-pe-reloc.ps1` 断言 → 存缓存 `qt-desktop-prefix-<ver>-<compiler>-<config>-<sha>-v3`。随后 `package-qt6` 把两份缓存还原到同一前缀，校验 `Qt6Core.dll` / `Qt6Cored.dll` 双存在，写 `qt.conf` 与合并的 `BUILD-INFO.txt`，7z `-mx=5` 打包。
 - **Qt5 与 `static-release`**：单 job 走 legacy 流程（qmake 或 CMake → build → install → 清理 → 打包），Qt6 static 用 `cmake --build . --parallel` + `ninja install` 并写 `bin/qt.conf`。
 
 拆 job 的理由：6 小时限制按 **job** 计而不是按 workflow 计。`-debug-and-release` 在多配置生成器下只是把两个配置塞进同一个构建树，总工作量不变，4 vCPU 上仍会超时；两个 runner 各编一个配置，墙钟降到约 3 小时。前缀用 `actions/cache` 在 job 间传递（artifact 免费额度 500 MB 装不下）。
@@ -150,6 +151,8 @@ qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoa
 - **MSVC Debug 构建期要跑 Debug 版 `rcc`/`moc`**：除 vcvars 外还需把 VS 的 `debug_nonredist` 与 SDK 的 `ucrtbased.dll` 目录放进 PATH，否则 `0xc0000135`。
 - **Qt 6.12.1 + Ninja Multi-Config 已知缺陷**：部分 QML 工具模块（如 `qmltime`）的 `.qmltypes` 未纳入构建图但 install 规则仍引用，报 `file(INSTALL) cannot find ...: File exists`（`File exists` 是残留 errno）。install 前用 `scripts/ensure-qmltypes.ps1` 补占位文件。
 - **MinGW 目标强制 `-skip qtwebengine -skip qtwebview`**：WebEngine 基于 Chromium，Windows 上要 MSVC；WebView 的 Windows 后端只有 WebView2（条件 `WIN32 AND MSVC`）和依赖 WebEngine 的插件，MinGW 编出来没有可用后端。
+- **Qt 6.12.1 未发布 qtwebengine 源码包**：`official_releases/qt/6.12/6.12.1/submodules/` 和 `qt-everywhere-src-6.12.1.zip` 里都没有 `qtwebengine/` 目录（6.10.1、6.11.0 有）。skip 解析的 `Test-Path` 不通过会静默 `continue`，所以 configure 既不报错也不加 `-skip`，容易误判成“已保留”。因此 QtWebView 在 Windows 上只剩 WebView2 后端：MSVC 目标由复合 action 下载 nuget 包、设 `WEBVIEW2_SDK_ROOT`，install 后断言 `qtwebview-config.h` 里 `webview2_plugin` 为 `1`。
+- QtWebView 是精简封装（`url`/`loadHtml`/`runJavaScript`/4 个 settings），WebView2 只是补后端，不提供 `QWebEngineView` 的请求拦截、JS 注入、DevTools 等能力；要这些仍需 QtWebEngine。
 - Qt 5.15.19 + MSVC 2026 不是官方支持组合（Qt 5.15 官方到 MSVC 2019），遇编译错误请改用 `qt5-mingw810_64`。
 - 所有可选 `curl` 下载后都清零 `$LASTEXITCODE`，避免 404（如缺失的 md5sums）让步骤误判失败。
 

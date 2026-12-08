@@ -188,6 +188,19 @@ jobs:
             # 兜底断言：即使以后有人把 --strip 加回来，或 PATH 里混进别的会改写 PE 头的工具，
             # 也在保存缓存前就失败，而不是产出一个“看起来正常”的包。
             & "$env:GITHUB_WORKSPACE\scripts\verify-pe-reloc.ps1" -Root $prefix
+            # QtWebView 的 Windows 后端只在 WebView2 SDK 就位时才会编译。这里断言它真的启用，
+            # 避免再次出现“配置里保留了 qtwebview、产物却没有任何后端”的静默失败。
+            if ($env:TOOLCHAIN -eq 'msvc') {
+              $wvCfg = Join-Path $prefix 'include\QtWebView\qtwebview-config.h'
+              if (Test-Path $wvCfg) {
+                if (-not (Select-String -Path $wvCfg -Pattern 'QT_FEATURE_webview_webview2_plugin\s+1' -Quiet)) {
+                  throw "WebView2 后端未启用：$wvCfg 中 webview2_plugin 不是 1"
+                }
+                Write-Output 'WebView2 后端已启用'
+              } else {
+                Write-Warning '未找到 qtwebview-config.h，qtwebview 可能未参与构建'
+              }
+            }
           } finally {
             Pop-Location
             $global:LASTEXITCODE = 0
@@ -199,9 +212,10 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ env.PREFIX }}\${{ matrix.compiler }}
-          # key 末尾的 -v2：v1 时期的前缀被 GNU strip 改坏过（BASERELOC 长度含零填充），
-          # actions/cache 对已存在的 key 不会覆盖，必须换 key 才能让修复后的构建真正落盘。
-          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-${{ matrix.config }}-${{ github.sha }}-v2
+          # key 末尾的 -v3：v1 的前缀被 GNU strip 改坏过（BASERELOC 长度含零填充）；
+          # v2 的 configure 里还没有 WebView2 SDK，qtwebview 的 Windows 后端全为 -1。
+          # actions/cache 对已存在的 key 不会覆盖，必须换 key 才能让新配置真正落盘。
+          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-${{ matrix.config }}-${{ github.sha }}-v3
 
   package-qt6:
     needs: [prepare, build-qt6-config]
@@ -228,13 +242,13 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.PREFIX }}\${{ matrix.compiler }}
-          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Debug-${{ github.sha }}-v2
+          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Debug-${{ github.sha }}-v3
 
       - name: Restore Release prefix
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.PREFIX }}\${{ matrix.compiler }}
-          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Release-${{ github.sha }}-v2
+          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Release-${{ github.sha }}-v3
 
       - name: Verify merged prefix
         shell: pwsh
