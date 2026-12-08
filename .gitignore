@@ -1,0 +1,5 @@
+*.7z
+*.zip
+manifest.json
+__pycache__/
+.workbuddy-ai/

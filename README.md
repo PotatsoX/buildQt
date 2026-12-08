@@ -1,0 +1,252 @@
+# buildQt
+
+[![build-qt-android](https://github.com/PotatsoX/buildQt/actions/workflows/build-qt-android.yml/badge.svg?branch=main)](https://github.com/PotatsoX/buildQt/actions/workflows/build-qt-android.yml)
+[![build-qt-desktop](https://github.com/PotatsoX/buildQt/actions/workflows/build-qt-desktop.yml/badge.svg?branch=main)](https://github.com/PotatsoX/buildQt/actions/workflows/build-qt-desktop.yml)
+
+在 GitHub 托管的 **Windows runner** 上从源码构建 Qt，产物直接可用：
+
+| 流水线 | 内容 | 产物 |
+|---|---|---|
+| `build-qt-android` | Android 版 Qt（NDK 交叉编译）+ 同轮自建的 Windows host 工具 | `qt-<ver>-android-<abi>-windows-host.7z`（target + host 双前缀） |
+| `build-qt-desktop` | Windows 桌面版 Qt，Qt5/Qt6 × MSVC/MinGW 共 4 个组合 | `Qt_<ver>-<linkage>_<compiler>.7z` |
+
+> 本仓库只构建 Qt 前缀，不构建、不签名 APK；APK 打包属于使用方的 `androiddeployqt + Gradle` 流程。
+
+## 工具链版本
+
+依据 [Qt 6.12 Tools and Versions](https://wiki.qt.io/Qt_6.12_Tools_and_Versions) 的 Windows 11 24H2 x86_64 列，全部在 workflow 里钉死版本，不使用 runner 预装。
+
+| 组件 | 版本 | 备注 |
+|---|---|---|
+| Qt 源码 | 6.12.1 | Android 与桌面共用 |
+| Android NDK | r30 | 官方 zip |
+| SDK Platform / Build Tools | android-37.0 / 37.0.0 | |
+| SDK Command-line Tools | 19.0 | |
+| CMake / Ninja | 4.3.2 / 1.10.2 | 固定下载 |
+| JDK | Temurin 21.0.9 | `actions/setup-java` |
+| MinGW-w64 | 15.1.0（posix-seh, msvcrt, rt_v12） | Android 侧作为 host 工具链；桌面侧为 `qt6-mingw1510_64` |
+| Python / Perl | 3.11.9 / Strawberry 5.42.2.1 | 官方列 3.8.1 / 5.32.0.1，均已无可用便携资产 |
+| OpenSSL | 3.5.4（仅头文件） | runtime SSL，不编译、不分发库 |
+
+官方文档的 Android 构建页写 MinGW-w64 **13.1**，版本页写 **15.1.0**；本仓库以版本页为准（与 Qt 6.12 官方 Windows 构建一致）。文档同时明确 “Qt for Android does not support building from source with MSVC”，所以 host 工具链只能用 MinGW，target 一律用 NDK clang。
+
+## Android 流水线
+
+`.github/workflows/build-qt-android.yml`，单 job，`windows-2022`，`timeout-minutes: 360`。
+
+### 参数
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `qt_version` | `6.12.1` | 必须是 `x.y.z` |
+| `skip_modules` | 见下 | 空格/逗号分隔；模块名走 `-skip`，`-` 开头的原样传给 configure |
+| `abi` | `arm64-v8a` | 可选 `armeabi-v7a` |
+| `host_only` | `false` | 只编 host 工具，调试用（不发 Release） |
+| `host_linkage` | `static` | `static` 时工具静态链接、前缀自包含；`shared` 时依赖 `Qt6*.dll` |
+
+其余（runner、OpenSSL 版本、host 模块集、host 工具裁剪口径）固定在 workflow 的 `env:` 里，改需编辑文件。
+
+### 模块选择
+
+Qt 顶层 `configure` 不做自动选择：源码树里有哪个模块就编哪个。缩小范围只有两种手段 —— `-skip <模块>` 删整个模块，`-no-feature-<feature>` 关模块内特性。**不采用删源码**：省不了 configure 时间，还多一轮十几万文件的删除写。
+
+默认值：
+
+```text
+qtwebengine qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoap qtwebchannel
+-no-feature-spatialaudio -no-feature-tiff
+```
+
+即：跳过 WebEngine 与 9 个模块，关闭空间音频与 TIFF。**PrintSupport 保留**（`QtPrintSupport` 完整编译），**qtscxml 保留**（QtScxml + QtStateMachine + StateMachine QML 类型；QtStateMachine 源码就在 `qtscxml/src/statemachine/`，跳过 qtscxml 会连带丢失）。
+
+解析规则：不以 `-` 开头的 token 转成 `-skip <token>`；以 `-` 开头的原样下发。host 阶段只消费模块名，不下发 feature 参数，避免 host 未编该模块时报 unknown feature。源码里不存在的模块名自动忽略。
+
+图像格式：只关 `tiff`，保留 `png / jpeg / webp / svg / ico / gif`。`bmp`/`ppm`/`xbm`/`xpm` 内建在 QtGui、`tga`/`wbmp`/`icns` 插件没有独立 feature，这 7 个无法用 configure 关闭。
+
+### 流程
+
+1. 恢复缓存（SDK/NDK、源码归档、OpenSSL 头文件、host 前缀、Gradle home）。
+2. 安装 JDK / Python / CMake / Ninja / Perl / Android SDK、NDK；MinGW 15.1.0 在 host 构建步骤内下载。
+3. **OpenSSL 头文件**：下载 3.5.4 源码 → `Configure` + `util/dofile.pl` 生成实体 `.h`（源码包里 `ssl.h` 等 28 个只有 `.h.in` 模板）→ 只留 `include/openssl` 并缓存。不编译库。
+4. 下载官方 zip 源码（md5 取自 `md5sums.txt`），7-Zip 全量解压。
+5. **host 工具（源码自建）**：MinGW `configure -skip <host 模块>` → build → `install --strip` 到 `D:\qt\host`，写 `.cache-ok`；命中缓存则整段跳过（这是最贵的一步，全模块实测约 2 小时 40 分）。
+6. **Gradle 离线缓存**：Qt 在 configure 阶段就校验 `~/.gradle` 里有没有 `Qt6Android.jar` 的依赖，缺失直接 `FATAL_ERROR`，所以先按报错给出的命令填充。
+7. **target 构建**：`configure.bat -qt-host-path D:\qt\host -android-abis <abi> ... -openssl-runtime` → 安装到 `D:\qt\android_<abi>`。
+8. `scripts/verify-android-prefix.py` 校验 ABI/关键库/host 工具/`Qt6Android.jar`/Gradle wrapper 与 SSL 三条断言，输出 `manifest.json`。
+9. **裁剪 host 前缀**：顶层只留 `bin`/`lib`/`mkspecs`/`metatypes`，`bin` 按导入目标 `IMPORTED_LOCATION` + 必需工具白名单裁剪，删减清单写 `prune-report.txt`。
+10. **重定位**：把构建机绝对路径改写成相对表达式（`target/bin/qmake*.bat` → `%~dp0..\..\host\bin\…`、`Qt6Dependencies.cmake` → `${Qt6_DIR}/../../../../host` 等），末尾硬校验整个前缀内 `D:\qt` 命中为 0。
+11. **冒烟**：用裁剪后的 host 对最小 Widgets+Quick 工程跑 `cmake` 配置，并**不传** `-DQT_HOST_PATH` 再配一次，证明相对路径真的生效；`androiddeployqt --help` 能打印即依赖齐全。
+12. 写 `BUILD-INFO.txt`（configure 原文、工具链版本、阶段耗时、裁剪记录、自检输出）。
+13. `7z -mx=9 -ms=on` 打包 target + host + `BUILD-INFO.txt`，上传 artifact。
+
+### host 模块集（`HOST_MODULES=auto`）
+
+依据各模块 `Qt6<Module>Dependencies.cmake` 的 `__qt_<Module>_tool_deps`（交叉编译时要从 host 前缀取哪些工具包）反推。白名单 14 个：
+
+```text
+qtbase qtsvg qtdeclarative qtshadertools qttools qtscxml qtremoteobjects qtgrpc
+qtquick3d qtquick3dphysics qtquicktimeline qtopcua qtlottie qtcanvaspainter
+```
+
+按默认 `skip_modules` 过滤掉 `qtgrpc` / `qtremoteobjects` / `qtopcua` 后，实际编译 **11 个**。`qtcanvaspainter` 是 6.12 新增且默认不跳过，必须常驻。工程用到白名单外模块的工具时，configure 会报找不到工具，把模块加进 `HOST_MODULES` 重跑即可。
+
+`host_tools=android` 时 `bin` 再做一层裁剪；怀疑裁得太狠就把 `HOST_TOOLS` 临时改成 `full` 复跑对比。
+
+### 缓存
+
+| 缓存 | key |
+|---|---|
+| Android SDK/NDK（约 3 GB） | `android-<ndk>-<platform>-<build-tools>-<cmdline>-v1` |
+| 源码归档（约 605 MB） | `qt-src-zip-<qt_version>-v1` |
+| OpenSSL 头文件 | `openssl-headers-<ver>-<hashFiles(workflow)>` |
+| host 前缀 | `qt-host-build-<ver>-<skip_key>-<linkage>-hostset<host_set>-mingw<ver>-cmake<ver>-v3` |
+| Gradle home | `gradle-qt<ver>-bt<build-tools>-v1` |
+
+`host_set` 在 `auto` 模式下取白名单内容的 SHA-256 前 8 位，白名单一变缓存即失效。缓存里存的是**已裁剪**的前缀：裁剪口径变化后必须手动 bump 末尾 `-vN`，否则会还原缺文件的前缀（命中时也会逐个 `Test-Path` 校验导入目标，缺失直接报错）。
+
+仓库缓存配额 10 GB，host 前缀是最贵的一项，命中即省掉约 2 小时 40 分的编译。
+
+## 桌面流水线
+
+`.github/workflows/build-qt-desktop.yml`，host = target，非交叉编译。
+
+| target | Qt | 编译器 | runner | 构建系统 |
+|---|---|---|---|---|
+| `qt5-mingw810_64` | 5.15.19 | MinGW-w64 8.1.0 | `windows-2022` | qmake + mingw32-make |
+| `qt5-msvc2026_64` | 5.15.19 | MSVC 2026 | `windows-2025-vs2026` | qmake + nmake |
+| `qt6-mingw1510_64` | 6.12.1 | MinGW-w64 15.1.0 | `windows-2022` | CMake + Ninja |
+| `qt6-msvc2026_64` | 6.12.1 | MSVC 2026 | `windows-2025-vs2026` | CMake + Ninja |
+
+### 参数
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `build_all` | `false` | `true` 时构建全部 4 个组合（`fail-fast: false`）；推 `qt-desktop-*` tag 时自动全量 |
+| `target` | `qt6-mingw1510_64` | 单个组合；`build_all=true` 时忽略 |
+| `linkage` | `shared-debug-and-release` | Qt5 用 `-shared -debug-and-release`；Qt6 拆成 Debug/Release 两个并行 job；`static-release` 走单 job |
+| `skip_modules` | 见下 | 仅 Qt6 生效；默认值沿用 Android 的调优集合，**保留 QtWebEngine** |
+| `make_examples_tests` | `false` | 默认加 `-nomake examples -nomake tests` |
+
+```text
+qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoap qtwebchannel
+-no-feature-spatialaudio -no-feature-tiff
+-no-feature-sql-psql -no-feature-sql-mysql -no-feature-sql-odbc -no-feature-sql-oci
+-no-feature-sql-db2 -no-feature-sql-ibase -no-feature-sql-mimer -no-feature-cups -no-feature-pkg-config
+```
+
+### 流程
+
+`prepare`（ubuntu-latest）算出矩阵，然后：
+
+- **Qt6 shared**：`build-qt6-config` 对每个 Qt6 目标生成 Debug / Release 两个 job，**并行**在各自 runner 上跑：复合 action `.github/actions/setup-qt-toolchain` 装工具链 → `configure -debug` 或 `-release`（单配置）→ build → `cmake --install` 到 `D:\qt-desktop\install\<compiler>` → `scripts/verify-pe-reloc.ps1` 断言 → 存缓存 `qt-desktop-prefix-<ver>-<compiler>-<config>-<sha>-v2`。随后 `package-qt6` 把两份缓存还原到同一前缀，校验 `Qt6Core.dll` / `Qt6Cored.dll` 双存在，写 `qt.conf` 与合并的 `BUILD-INFO.txt`，7z `-mx=5` 打包。
+- **Qt5 与 `static-release`**：单 job 走 legacy 流程（qmake 或 CMake → build → install → 清理 → 打包），Qt6 static 用 `cmake --build . --parallel` + `ninja install` 并写 `bin/qt.conf`。
+
+拆 job 的理由：6 小时限制按 **job** 计而不是按 workflow 计。`-debug-and-release` 在多配置生成器下只是把两个配置塞进同一个构建树，总工作量不变，4 vCPU 上仍会超时；两个 runner 各编一个配置，墙钟降到约 3 小时。前缀用 `actions/cache` 在 job 间传递（artifact 免费额度 500 MB 装不下）。
+
+### 注意事项
+
+- **MSVC 目标绝不能用 `cmake --install --strip`**。PATH 里的 GNU strip（由 Strawberry Perl 的 `c\bin` 提供，MSVC job 并不装 MinGW）会重写 PE 头，把 `DataDirectory[BASERELOC].Size` 从精确块长度改成 `.reloc` 节的 `VirtualSize`。Debug 默认 `/INCREMENTAL`，该节尾部有零填充，加载器把填充当重定位块继续解析，走出镜像即 `LoadLibrary` 998 / 进程 `0xc0000005`；Release 因 `/INCREMENTAL:NO` 下两者相等而不受影响。所以 install 只在 `TOOLCHAIN=mingw` 时带 `--strip`，并用 `verify-pe-reloc.ps1` 在存缓存前、打包前各断言一次。
+- **MSVC configure 必须传 `-platform win32-msvc`**，Qt 靠它推导编译器为 `cl`；用 `-DCMAKE_CXX_COMPILER=cl.exe` 会被 configure.bat 当成编译宏，CMake 转而探测 PATH 里的 clang（vcvars 会加入），触发 STL1009。
+- **MSVC Debug 构建期要跑 Debug 版 `rcc`/`moc`**：除 vcvars 外还需把 VS 的 `debug_nonredist` 与 SDK 的 `ucrtbased.dll` 目录放进 PATH，否则 `0xc0000135`。
+- **Qt 6.12.1 + Ninja Multi-Config 已知缺陷**：部分 QML 工具模块（如 `qmltime`）的 `.qmltypes` 未纳入构建图但 install 规则仍引用，报 `file(INSTALL) cannot find ...: File exists`（`File exists` 是残留 errno）。install 前用 `scripts/ensure-qmltypes.ps1` 补占位文件。
+- **MinGW 目标强制 `-skip qtwebengine -skip qtwebview`**：WebEngine 基于 Chromium，Windows 上要 MSVC；WebView 的 Windows 后端只有 WebView2（条件 `WIN32 AND MSVC`）和依赖 WebEngine 的插件，MinGW 编出来没有可用后端。
+- Qt 5.15.19 + MSVC 2026 不是官方支持组合（Qt 5.15 官方到 MSVC 2019），遇编译错误请改用 `qt5-mingw810_64`。
+- 所有可选 `curl` 下载后都清零 `$LASTEXITCODE`，避免 404（如缺失的 md5sums）让步骤误判失败。
+
+## 发布 Release
+
+两条流水线的发布逻辑对称，只有 tag 前缀不同：
+
+| | build-qt-desktop | build-qt-android |
+|---|---|---|
+| tag | `qt-desktop-*` | `qt-android-*` |
+| 条件 | `startsWith(github.ref, 'refs/tags/')` | 同上，且 `HOST_ONLY != 'true'` |
+| action | `softprops/action-gh-release@v3` | 同 |
+| 说明 | `generate_release_notes: true` | 同 |
+
+```bash
+git tag qt-desktop-2026.12.08 && git push origin qt-desktop-2026.12.08   # 4 个组合全量构建 + 发布
+git tag qt-android-2026.12.08 && git push origin qt-android-2026.12.08   # 单 ABI 构建 + 发布
+```
+
+`workflow_dispatch` 只产出 artifact，不创建 Release。补发附件用 `gh release upload <tag> <file>`（同名覆盖）。
+
+首次发版前确认仓库 Settings → Actions → General 的 Workflow permissions 是 *Read and write*，否则发布步骤 403。单个附件上限 2 GB。
+
+## 使用方法
+
+### Android 产物
+
+7z 解压到一个目录，得到两个**同级**目录 `android_<abi>\` 与 `host\`，保持同级且不改名：
+
+```powershell
+cmake -S <your-app> -B build `
+  -DCMAKE_TOOLCHAIN_FILE="D:\qt\android_<abi>\lib\cmake\Qt6\qt.toolchain.cmake" `
+  -DANDROID_NDK_ROOT="C:\android\ndk\android-ndk-r30" `
+  -DANDROID_SDK_ROOT="C:\android\sdk" `
+  -DCMAKE_PREFIX_PATH="D:\qt\android_<abi>"
+```
+
+`qt.toolchain.cmake` 内置了 `/opt/android/...` 的默认路径，必须显式传 NDK/SDK。**`QT_HOST_PATH` 可省略**：重定位步骤已把 target 前缀里的路径改成相对表达式，`find_package(Qt6)` 会按同级目录自己找到 `host\`；显式传仍有效（优先级更高），用于 host 放在别处。
+
+host 前缀只提供工具，按 Android 构建链路白名单裁剪过（`designer`/`linguist` 等桌面工具不在其中），不能当桌面 SDK 用。
+
+### 桌面产物
+
+7z 解压即得完整安装前缀（`bin`/`lib`/`include`/`plugins`/`qml`/`mkspecs`）。`shared-debug-and-release` 的 `bin` 里同时有 `Qt6Core.dll` 与 `Qt6Cored.dll`；`static-release` 只有 `.lib`/`.a`。
+
+### 下游如何用 TLS
+
+产物把 SSL **能力编入**（`-openssl-runtime`），但不链接、不分发 OpenSSL，`libQt6Network` 与 `plugins/tls/*qopensslbackend*` 在运行期才加载库。
+
+- App 要自己把 OpenSSL 3.x 的 `libssl_3.so` / `libcrypto_3.so` 打进 APK：CMake 用 `QT_ANDROID_EXTRA_LIBS`，qmake 用 `ANDROID_EXTRA_LIBS`。这两个变量**只负责塞进 APK，不改名**。
+- Qt 6.12 在 Android 上按 `libssl.so` + `"_" QT_OPENSSL_VERSION` 加载，即 `libssl_3.so`。库名不是这个后缀时，启动前 `qputenv("ANDROID_OPENSSL_SUFFIX", "<后缀>")`。
+- 不提供库时 `QSslSocket::supportsSsl()` 返回 `false`，HTTPS 不可用但不崩溃。
+
+## 验证与自检
+
+- `scripts/verify-android-prefix.py`：按 ABI 校验 ELF class/machine、关键库、host 工具、`Qt6Android.jar`、Gradle wrapper，以及 SSL 三条断言（`QT_FEATURE_ssl=1`、`libQt6Network` 的 `NEEDED` 不含 `libssl`/`libcrypto`、前缀内无 `libssl*.so`）。
+- `scripts/verify-pe-reloc.ps1`：解析 PE 的 `DataDirectory[5]`，按 `SizeOfBlock` 游走实际块，与目录 `Size` 比对；剩余 ≥ 8 字节即判损坏（不足 8 字节视为对齐填充放行）。
+- `scripts/ensure-qmltypes.ps1`：为 install 规则引用但未生成的 `.qmltypes` 补最小占位文件。
+- 打包前各步骤自带自检：`qmake -query QT_VERSION`、`moc --version`、`androiddeployqt --help` 等，只看是否出现 `STATUS_DLL_NOT_FOUND`（`-1073741515`）或 `STATUS_ENTRYPOINT_NOT_FOUND`（`-1073741511`）。
+
+本机只做静态校验（YAML、PowerShell/Python 语法），Qt 编译由 CI 执行。
+
+## 故障排查
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| host 工具退出码 `-1073741511` / 缺 `libstdc++-6.dll` | host 是 MinGW 共享构建，DLL 只在 exe 同目录与 PATH 里找；PATH 里其他 MinGW 的同名 DLL 版本不符也会触发 | 把 `libstdc++-6.dll`/`libgcc_s_seh-1.dll`/`libwinpthread-1.dll` 补进 `host\bin`；自检时避开其他 MinGW |
+| `find_package(Qt6)` 报 imported target references the file ... does not exist | 删掉了被 `Qt6*Targets*.cmake` 引用的 exe；或 `QT_HOST_PATH` 指错 | 先 `HOST_TOOLS=full` 复跑确认是否裁得太狠；确需该工具就加进白名单 |
+| `find_package(Qt6 COMPONENTS <Module>)` 找不到 `Qt6<Module>Tools` | host 未编该模块；`Qt6<Module>Dependencies.cmake` 末尾无条件 `set(..._FOUND TRUE)` 把失败延后了 | 把模块加进 `HOST_MODULES` 重跑 |
+| target configure 报 `The offline Gradle check failed` | `~/.gradle` 缺 `Qt6Android.jar` 依赖，或 `build-tools/<rev>` 缺失 | 看日志里打印的 wrapper 属性与 `gradlew --version`；SDK 缓存过期就删 `android-*` 缓存 |
+| 7z 报 `There is not enough space on the disk` | D: 盘约 14 GB，debug+release 会接近上限 | 工作流已在打包前清理 build 目录与源码树并做空间预检；仍不足就加长 `skip_modules` |
+| job 显示 `cancelled` 且耗时正好 6 小时 | 托管 runner 的 job 硬上限，不是被取消 | 见下方“已知限制”，靠拆 job 或加长 skip 列表解决 |
+
+## 已知限制
+
+- **6 小时 job 硬上限**（`timeout-minutes: 360` 已到顶）。Android 单 job 无法再拆（host 必须先于 target），只能靠 `skip_modules` 与缓存压缩时间；桌面的 Qt6 shared 已拆成两个并行 job 规避。
+- **host 每轮必编**（Android 侧）：全模块实测约 2 小时 40 分，只有前缀缓存命中才跳过。
+- **未在本机编译验证**：Qt 6.12 + MinGW 15.1.0 + CMake 4.3.2 的组合以官方版本页为准，差异以 CI 结果为准。
+- **SSL 为 runtime 模式**：不含 TLS 库，缺库时 https 不可用（见上）。
+- **裁剪风险**：host 前缀按导入目标白名单裁剪，工程用到白名单外的工具时 configure 会失败；`HOST_TOOLS=full` 可跳过 `bin` 裁剪。
+- artifact 是未签名的 Qt 前缀，不含 APK 与签名材料；`arm64-v8a`/`armeabi-v7a` 之外的 ABI（`x86_64`、`x86`）未提供。
+
+## 参考与取舍
+
+- 参数基线取自 [yuanpeirong/buildQt](https://github.com/yuanpeirong/buildQt)（全量解压 + `-nomake examples -nomake tests` + `-skip qtwebengine`），Qt6 的 `cmake --build . --parallel` + `ninja install` 也来自其 `shared-debug-and-release` 分支。
+- 工作流组织（`workflow_dispatch`、7z artifact、tag release）参考 [PotatsoX/buildQt](https://github.com/PotatsoX/buildQt)，但那是 Qt 5.15 + MinGW 8.1 的桌面构建，配置不沿用。
+- 不采纳 [Fs-scripts](https://github.com/Fsu0413/Fs-scripts) 的三点：直调 CMake 取代 `configure.bat`（丢掉 feature 推导）、自建静态 OpenSSL 链进 `libQt6Network`（多一条交叉编译链，且 prefix 被绑死版本）、把 host 复制进 target 前缀（会让 target 出现 PE 文件，破坏“纯 Android 前缀”的校验口径，且依赖 Qt 未承诺可重定位的内部变量）。
+- 不做 ccache/sccache：Windows 下 MSVC 与 NDK clang 两套工具链的缓存隔离配置成本高，Qt 官方 CI 也不用，收益靠 host 前缀缓存已覆盖。
+
+## 文件
+
+```text
+.github/workflows/build-qt-android.yml        # Android：host 自建 + target 交叉编译
+.github/workflows/build-qt-desktop.yml        # 桌面：Qt5/Qt6 × MSVC/MinGW
+.github/actions/setup-qt-toolchain/action.yml # 复合 action：工具链安装 / MSVC 初始化 / 源码下载解压
+scripts/fetch-qt-source.ps1                   # 源码下载（md5 校验，双地址回退）与全量解压
+scripts/verify-android-prefix.py              # target 产物结构与 ABI 校验 + manifest
+scripts/ensure-qmltypes.ps1                   # 补齐 install 规则引用的 .qmltypes
+scripts/verify-pe-reloc.ps1                   # 校验 PE 重定位目录未被外部工具改写
+```
