@@ -7,7 +7,7 @@
 
 | 流水线 | 内容 | 产物 |
 |---|---|---|
-| `build-qt-android` | Android 版 Qt（NDK 交叉编译）+ 同轮自建的 Windows host 工具 | `qt-<ver>-android-<abi>-windows-host.7z`（target + host 双前缀） |
+| `build-qt-android` | Android 版 Qt（NDK 交叉编译）+ 同轮自建的 Windows host 工具 | `qt-<ver>-android-<abi>-windows-host.7z`（target + host 双前缀 + manifest） |
 | `build-qt-desktop` | Windows 桌面版 Qt，Qt5/Qt6 × MSVC/MinGW 共 4 个组合 | `Qt_<ver>-<linkage>_<compiler>.7z` |
 
 > 本仓库只构建 Qt 前缀，不构建、不签名 APK；APK 打包属于使用方的 `androiddeployqt + Gradle` 流程。
@@ -44,6 +44,7 @@
 | `abi` | `arm64-v8a` | 可选 `armeabi-v7a` |
 | `host_only` | `false` | 只编 host 工具，调试用（不发 Release） |
 | `host_linkage` | `static` | `static` 时工具静态链接、前缀自包含；`shared` 时依赖 `Qt6*.dll` |
+| `ltcg` | `enabled` | target Release 追加 `-ltcg`（ThinLTO + `-O2`/`-O3`）；`disabled` 可缩短构建或排查链接问题；host 始终不启用 |
 
 其余（runner、OpenSSL 版本、host 模块集、host 工具裁剪口径）固定在 workflow 的 `env:` 里，改需编辑文件。
 
@@ -72,13 +73,13 @@ qtwebengine qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qtta
 4. 下载官方 zip 源码（md5 取自 `md5sums.txt`），7-Zip 全量解压。
 5. **host 工具（源码自建）**：MinGW `configure -skip <host 模块>` → build → `install --strip` 到 `D:\qt\host`，写 `.cache-ok`；命中缓存则整段跳过（这是最贵的一步，全模块实测约 2 小时 40 分）。
 6. **Gradle 离线缓存**：Qt 在 configure 阶段就校验 `~/.gradle` 里有没有 `Qt6Android.jar` 的依赖，缺失直接 `FATAL_ERROR`，所以先按报错给出的命令填充。
-7. **target 构建**：`configure.bat -qt-host-path D:\qt\host -android-abis <abi> ... -openssl-runtime` → 安装到 `D:\qt\android_<abi>`。
+7. **target 构建**：`configure.bat -qt-host-path D:\qt\host -android-abis <abi> ... -openssl-runtime`（`ltcg=enabled` 时追加 `-ltcg`，并断言 CMakeCache 中 Release IPO 为 ON）→ 安装到 `D:\qt\android_<abi>`。
 8. `scripts/verify-android-prefix.py` 校验 ABI/关键库/host 工具/`Qt6Android.jar`/Gradle wrapper 与 SSL 三条断言，输出 `manifest.json`。
 9. **裁剪 host 前缀**：顶层只留 `bin`/`lib`/`mkspecs`/`metatypes`，`bin` 按导入目标 `IMPORTED_LOCATION` + 必需工具白名单裁剪，删减清单写 `prune-report.txt`。
 10. **重定位**：把构建机绝对路径改写成相对表达式（`target/bin/qmake*.bat` → `%~dp0..\..\host\bin\…`、`Qt6Dependencies.cmake` → `${Qt6_DIR}/../../../../host` 等），末尾硬校验整个前缀内 `D:\qt` 命中为 0。
 11. **冒烟**：用裁剪后的 host 对最小 Widgets+Quick 工程跑 `cmake` 配置，并**不传** `-DQT_HOST_PATH` 再配一次，证明相对路径真的生效；`androiddeployqt --help` 能打印即依赖齐全。
 12. 写 `BUILD-INFO.txt`（configure 原文、工具链版本、阶段耗时、裁剪记录、自检输出）。
-13. `7z -mx=9 -ms=on` 打包 target + host + `BUILD-INFO.txt`，上传 artifact。
+13. `7z a -t7z -mx=9 -ms=on` 把 target + host + `BUILD-INFO.txt` + `manifest.json` 打成**单个 7z**；artifact 用 `archive: false` 原样上传，Release 也直接发同一个 7z（只有一层，不再套外层 zip）。
 
 ### host 模块集（`HOST_MODULES=auto`）
 
@@ -103,7 +104,7 @@ qtquick3d qtquick3dphysics qtquicktimeline qtopcua qtlottie qtcanvaspainter
 | host 前缀 | `qt-host-build-<ver>-<skip_key>-<linkage>-hostset<host_set>-mingw<ver>-cmake<ver>-v3` |
 | Gradle home | `gradle-qt<ver>-bt<build-tools>-v1` |
 
-`host_set` 在 `auto` 模式下取白名单内容的 SHA-256 前 8 位，白名单一变缓存即失效。缓存里存的是**已裁剪**的前缀：裁剪口径变化后必须手动 bump 末尾 `-vN`，否则会还原缺文件的前缀（命中时也会逐个 `Test-Path` 校验导入目标，缺失直接报错）。
+`host_set` 在 `auto` 模式下取白名单内容的 SHA-256 前 8 位，白名单一变缓存即失效。缓存里存的是**已裁剪**的前缀：裁剪口径变化后必须手动 bump 末尾 `-vN`，否则会还原缺文件的前缀（命中时也会逐个 `Test-Path` 校验导入目标，缺失直接报错）。桌面 `build-qt6-config` 的单配置前缀缓存 key 带 `ltcg` 维度，同一 commit 下切换 LTCG 不会误用另一配置的前缀。
 
 仓库缓存配额 10 GB，host 前缀是最贵的一项，命中即省掉约 2 小时 40 分的编译。
 
@@ -127,6 +128,7 @@ qtquick3d qtquick3dphysics qtquicktimeline qtopcua qtlottie qtcanvaspainter
 | `linkage` | `shared-debug-and-release` | Qt5 用 `-shared -debug-and-release`；Qt6 拆成 Debug/Release 两个并行 job；`static-release` 走单 job |
 | `skip_modules` | 见下 | 仅 Qt6 生效；默认值沿用 Android 的调优集合。注意 6.12.1 官方未发布 qtwebengine 源码包，该模块实际不会参与构建 |
 | `make_examples_tests` | `false` | 默认加 `-nomake examples -nomake tests` |
+| `ltcg` | `enabled` | 仅 Qt6 shared 的 Release job 追加 `-ltcg`（MSVC `/GL` + `/LTCG`，MinGW LTO）；Debug、static-release、Qt5 不启用 |
 
 ```text
 qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoap qtwebchannel
@@ -139,7 +141,7 @@ qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoa
 
 `prepare`（ubuntu-latest）算出矩阵，然后：
 
-- **Qt6 shared**：`build-qt6-config` 对每个 Qt6 目标生成 Debug / Release 两个 job，**并行**在各自 runner 上跑：复合 action `.github/actions/setup-qt-toolchain` 装工具链（MSVC 目标额外装 WebView2 SDK）→ `configure -debug` 或 `-release`（单配置）→ build → `cmake --install` 到 `D:\qt-desktop\install\<compiler>` → `scripts/verify-pe-reloc.ps1` 断言 → 存缓存 `qt-desktop-prefix-<ver>-<compiler>-<config>-<sha>-v3`。随后 `package-qt6` 把两份缓存还原到同一前缀，校验 `Qt6Core.dll` / `Qt6Cored.dll` 双存在，写 `qt.conf` 与合并的 `BUILD-INFO.txt`，7z `-mx=5` 打包。
+- **Qt6 shared**：`build-qt6-config` 对每个 Qt6 目标生成 Debug / Release 两个 job，**并行**在各自 runner 上跑：复合 action `.github/actions/setup-qt-toolchain` 装工具链（MSVC 目标额外装 WebView2 SDK）→ `configure -debug` 或 `-release`（单配置，Release 在 `ltcg=enabled` 时追加 `-ltcg` 并断言 IPO 生效）→ build → `cmake --install` 到 `D:\qt-desktop\install\<compiler>` → `scripts/verify-pe-reloc.ps1` 断言 → 存缓存 `qt-desktop-prefix-<ver>-<compiler>-<config>-<ltcg>-<sha>-v4`。随后 `package-qt6` 把两份缓存还原到同一前缀，校验 `Qt6Core.dll` / `Qt6Cored.dll` 双存在，写 `qt.conf` 与合并的 `BUILD-INFO.txt`，用 `7z a -t7z -mx=5` 打成单个 7z；artifact 用 `archive: false` 原样上传，Release 直接发这个 7z。
 - **Qt5 与 `static-release`**：单 job 走 legacy 流程（qmake 或 CMake → build → install → 清理 → 打包），Qt6 static 用 `cmake --build . --parallel` + `ninja install` 并写 `bin/qt.conf`。
 
 拆 job 的理由：6 小时限制按 **job** 计而不是按 workflow 计。`-debug-and-release` 在多配置生成器下只是把两个配置塞进同一个构建树，总工作量不变，4 vCPU 上仍会超时；两个 runner 各编一个配置，墙钟降到约 3 小时。前缀用 `actions/cache` 在 job 间传递（artifact 免费额度 500 MB 装不下）。
@@ -172,7 +174,7 @@ git tag qt-desktop-2026.12.08 && git push origin qt-desktop-2026.12.08   # 4 个
 git tag qt-android-2026.12.08 && git push origin qt-android-2026.12.08   # 单 ABI 构建 + 发布
 ```
 
-`workflow_dispatch` 只产出 artifact，不创建 Release。补发附件用 `gh release upload <tag> <file>`（同名覆盖）。
+`workflow_dispatch` 只产出 artifact，不创建 Release。补发附件用 `gh release upload <tag> <file>`（同名覆盖）。artifact 与 Release 附件是同一个单层 7z：`upload-artifact` 使用 `archive: false` 原样上传，不再生成外层 zip（artifact 名称取 7z 文件名）。
 
 首次发版前确认仓库 Settings → Actions → General 的 Workflow permissions 是 *Read and write*，否则发布步骤 403。单个附件上限 2 GB。
 
@@ -180,7 +182,7 @@ git tag qt-android-2026.12.08 && git push origin qt-android-2026.12.08   # 单 A
 
 ### Android 产物
 
-7z 解压到一个目录，得到两个**同级**目录 `android_<abi>\` 与 `host\`，保持同级且不改名：
+7z 解压到一个目录，得到两个**同级**目录 `android_<abi>\` 与 `host\`，以及根目录的 `manifest.json` / `BUILD-INFO.txt`；两个目录保持同级且不改名：
 
 ```powershell
 cmake -S <your-app> -B build `
@@ -223,7 +225,7 @@ host 前缀只提供工具，按 Android 构建链路白名单裁剪过（`desig
 | `find_package(Qt6)` 报 imported target references the file ... does not exist | 删掉了被 `Qt6*Targets*.cmake` 引用的 exe；或 `QT_HOST_PATH` 指错 | 先 `HOST_TOOLS=full` 复跑确认是否裁得太狠；确需该工具就加进白名单 |
 | `find_package(Qt6 COMPONENTS <Module>)` 找不到 `Qt6<Module>Tools` | host 未编该模块；`Qt6<Module>Dependencies.cmake` 末尾无条件 `set(..._FOUND TRUE)` 把失败延后了 | 把模块加进 `HOST_MODULES` 重跑 |
 | target configure 报 `The offline Gradle check failed` | `~/.gradle` 缺 `Qt6Android.jar` 依赖，或 `build-tools/<rev>` 缺失 | 看日志里打印的 wrapper 属性与 `gradlew --version`；SDK 缓存过期就删 `android-*` 缓存 |
-| 7z 报 `There is not enough space on the disk` | D: 盘约 14 GB，debug+release 会接近上限 | 工作流已在打包前清理 build 目录与源码树并做空间预检；仍不足就加长 `skip_modules` |
+| 打包（7z）报 `There is not enough space on the disk` | D: 盘约 14 GB，debug+release 会接近上限 | 工作流已在打包前清理 build 目录与源码树并做空间预检；仍不足就加长 `skip_modules` |
 | job 显示 `cancelled` 且耗时正好 6 小时 | 托管 runner 的 job 硬上限，不是被取消 | 见下方“已知限制”，靠拆 job 或加长 skip 列表解决 |
 
 ## 已知限制
@@ -234,6 +236,24 @@ host 前缀只提供工具，按 Android 构建链路白名单裁剪过（`desig
 - **SSL 为 runtime 模式**：不含 TLS 库，缺库时 https 不可用（见上）。
 - **裁剪风险**：host 前缀按导入目标白名单裁剪，工程用到白名单外的工具时 configure 会失败；`HOST_TOOLS=full` 可跳过 `bin` 裁剪。
 - artifact 是未签名的 Qt 前缀，不含 APK 与签名材料；`arm64-v8a`/`armeabi-v7a` 之外的 ABI（`x86_64`、`x86`）未提供。
+- 产物为单层 7z（LZMA2），需使用 7-Zip 等支持 7z 的工具解压；Release 仍受单个附件 2 GB 上限约束。
+
+## 编译优化
+
+Release 默认按「-O2/-O3 + 链接期优化 + strip」平衡体积与速度，不全局压成 `-Oz`，也不盲目上 `-O3` 或本机 CPU 指令集：
+
+| 适用范围 | 默认行为 | 说明 |
+|---|---|---|
+| Android target Release | `-ltcg` | Qt configure 转成 `CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON`，NDK Clang 走 ThinLTO；Qt 的 Android Clang 配置同时由 `-Oz` 切到 `-O2`（标记为 optimize_full 的热点模块用 `-O3`）。安装时 `--strip` 去掉 `.symtab/.strtab`，只保留运行时需要的 `.dynsym`。 |
+| 桌面 Qt6 shared Release | `-ltcg` | CMake IPO：MSVC 编译 `/GL`、链接 `/LTCG`；MinGW GCC 由 CMake 传 `-flto=auto -fno-fat-lto-objects`。Debug job 不传 `-ltcg`。 |
+| Debug 配置 | 不变 | Android 仅构建 Release；桌面 Qt6 Debug 不启用 LTCG，保留调试信息与可调试性。 |
+| 桌面 Qt6 static-release | 不启用 | 静态库若带 LTO 对象，会把链接时的优化要求传给下游（Qt 在 GCC 路径还会为静态库补 `-ffat-lto-objects`，`.a` 反而变大）。保持常规静态库更稳妥，Release 默认优化不变。 |
+| 桌面 Qt5、Android 自建 host 工具 | 不启用 | Qt5 是旧工具链兼容路径；host 只在构建机运行，开 LTCG 只会拖慢最贵的 host 阶段并增大缓存。两者维持原有 Release 优化与 strip。 |
+
+- 没有全局加 `-O3`、`-march=native`、`-mcpu=native`：前者明显增大代码体积与编译时间；后者要求编译机与运行机 CPU 指令集一致，分发的 SDK 在旧设备或不同 runner 上会触发非法指令。
+- 不手动叠 `-ffunction-sections`/`--gc-sections`：共享库主要靠 Qt 已启用的导出裁剪（`reduce_exports`）与 strip；静态链接的裁剪由 Qt 的 `gc_binaries` 管理。
+- 生效校验：启用 LTCG 的 job 在 configure 后硬断言 `CMakeCache.txt` 含 `CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON`，避免参数拼错被静默忽略；`BUILD-INFO.txt` 的 configure 命令与 `LTCG` 字段记录本次选择。`skip_modules` 里的 `-ltcg`/`-no-ltcg` 会被忽略，是否启用只看 `ltcg` 输入。
+- 代价与回退：LTCG 会增加编译/链接时间与内存占用。若 CI 逼近 6 小时上限或工具链链接失败，把 `workflow_dispatch` 的 `ltcg` 改为 `disabled` 即可关闭；桌面单配置前缀缓存 key 已包含该维度。真实提速幅度需在目标 Android 设备与实际应用上测量，本仓库只构建 Qt 前缀。
 
 ## 参考与取舍
 

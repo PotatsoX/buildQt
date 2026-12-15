@@ -26,6 +26,14 @@ on:
         options:
           - shared-debug-and-release
           - static-release
+      ltcg:
+        description: "Qt6 shared Release 启用 LTCG（MSVC /GL + /LTCG，MinGW LTO；Debug 不受影响；static-release 与 Qt5 不启用）；disabled 可缩短构建时间或排查链接问题"
+        required: false
+        type: choice
+        default: enabled
+        options:
+          - enabled
+          - disabled
       skip_modules:
         description: "要跳过的模块与特性（空格分隔）：模块名走 -skip，以 - 开头的原样传给 configure（仅 Qt6 生效）。默认沿用 Android 流程调过的集合，让完整构建能在 6 小时 job 上限内完成"
         required: false
@@ -52,6 +60,7 @@ jobs:
       linkage: ${{ steps.plan.outputs.linkage }}
       skip_modules: ${{ steps.plan.outputs.skip_modules }}
       make_examples_tests: ${{ steps.plan.outputs.make_examples_tests }}
+      ltcg: ${{ steps.plan.outputs.ltcg }}
     steps:
       - name: Compute build matrix
         id: plan
@@ -83,6 +92,8 @@ jobs:
           echo "linkage=${{ inputs.linkage || 'shared-debug-and-release' }}" >> "$GITHUB_OUTPUT"
           echo "skip_modules=${{ inputs.skip_modules || 'qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoap qtwebchannel -no-feature-spatialaudio -no-feature-tiff -no-feature-sql-psql -no-feature-sql-mysql -no-feature-sql-odbc -no-feature-sql-oci -no-feature-sql-db2 -no-feature-sql-ibase -no-feature-sql-mimer -no-feature-cups -no-feature-pkg-config' }}" >> "$GITHUB_OUTPUT"
           echo "make_examples_tests=${{ inputs.make_examples_tests || false }}" >> "$GITHUB_OUTPUT"
+          # 用 choice 而非 boolean，tag 推送（inputs 为空）与显式 disabled 两种情况都不会误判
+          echo "ltcg=${{ inputs.ltcg || 'enabled' }}" >> "$GITHUB_OUTPUT"
           echo "Build plan: $(echo "$SELECTED" | jq -c .)"
 
   # Qt6 shared-debug-and-release：Debug / Release 各占一个 job，在两个 runner 上并行编译，
@@ -105,6 +116,7 @@ jobs:
       PLATFORM_SPEC: ${{ matrix.platform }}
       SKIP_MODULES: ${{ needs.prepare.outputs.skip_modules }}
       MAKE_EXAMPLES_TESTS: ${{ needs.prepare.outputs.make_examples_tests }}
+      RELEASE_LTCG: ${{ needs.prepare.outputs.ltcg }}
       WORK_ROOT: D:\qt-desktop
       ARCHIVE_DIR: D:\qt-desktop\archives
       SRC_ROOT: D:\qt-desktop\src
@@ -160,8 +172,12 @@ jobs:
           $cfg = @('-opensource', '-confirm-license', '-prefix', $prefix, '-platform', $env:PLATFORM_SPEC, '-opengl', 'desktop')
           if ($env:CONFIG -eq 'Debug') { $cfg += '-debug' } else { $cfg += '-release' }
           if ($env:MAKE_EXAMPLES_TESTS -ne 'true') { $cfg += @('-nomake', 'examples', '-nomake', 'tests') }
-          $cfg += $featureArgs
+          # skip_modules 里的 -ltcg/-no-ltcg 统一剔除，LTCG 只由 workflow 的 ltcg 输入决定，避免开关重复
+          $cfg += @($featureArgs | Where-Object { $_ -notin @('-ltcg', '-no-ltcg') })
           $cfg += $skipArgs
+          # Release 性能优化：-ltcg 由 Qt configure 转成 CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON，
+          # MSVC 走 /GL+/LTCG，MinGW 走 GCC LTO；只在 Release job 追加，Debug 保持可调试性。
+          if ($env:CONFIG -eq 'Release' -and $env:RELEASE_LTCG -ne 'disabled') { $cfg += '-ltcg' }
 
           New-Item -ItemType Directory -Force -Path $env:BUILD_DIR | Out-Null
           Push-Location $env:BUILD_DIR
@@ -171,6 +187,14 @@ jobs:
             Write-Output "configure: $cfgLine"
             & (Join-Path $env:QT_SRC 'configure.bat') @cfg
             if ($LASTEXITCODE -ne 0) { throw "Qt6 configure 失败 ($env:CONFIG)" }
+            # 硬断言：-ltcg 若因 configure 变更被静默忽略，就在编译前失败，不产出看似正常的慢包
+            if ($env:CONFIG -eq 'Release' -and $env:RELEASE_LTCG -ne 'disabled') {
+              $cache = Join-Path $env:BUILD_DIR 'CMakeCache.txt'
+              $ltcgOn = (Test-Path -LiteralPath $cache) -and
+                [bool](Select-String -LiteralPath $cache -Pattern '^CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE:[^=]+=ON\s*$' -Quiet)
+              if (-not $ltcgOn) { throw "Qt6 Release LTCG 未生效：CMakeCache 缺少 CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON ($env:CONFIG)" }
+              Write-Output "Qt6 Release LTCG 已生效（CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON）"
+            }
             & cmake --build . --parallel
             if ($LASTEXITCODE -ne 0) { throw "Qt6 编译失败 ($env:CONFIG)" }
             & "$env:GITHUB_WORKSPACE\scripts\ensure-qmltypes.ps1" -BuildDir $env:BUILD_DIR
@@ -205,17 +229,19 @@ jobs:
             Pop-Location
             $global:LASTEXITCODE = 0
           }
-          $info = @("Config: $env:CONFIG", "Qt version: $env:QT_VERSION", "Compiler: $env:COMPILER", "Configure: $(Get-Content "$env:WORK_ROOT\configure-command.txt" -Raw)")
+          $ltcgInfo = if ($env:CONFIG -eq 'Release') { $env:RELEASE_LTCG } else { 'off（Debug 不启用）' }
+          $info = @("Config: $env:CONFIG", "Qt version: $env:QT_VERSION", "Compiler: $env:COMPILER", "LTCG: $ltcgInfo", "Configure: $(Get-Content "$env:WORK_ROOT\configure-command.txt" -Raw)")
           $info | Out-File -FilePath (Join-Path $prefix "BUILD-INFO-$($env:CONFIG).txt") -Encoding utf8
 
       - name: Cache single-config prefix
         uses: actions/cache@v6
         with:
           path: ${{ env.PREFIX }}\${{ matrix.compiler }}
-          # key 末尾的 -v3：v1 的前缀被 GNU strip 改坏过（BASERELOC 长度含零填充）；
-          # v2 的 configure 里还没有 WebView2 SDK，qtwebview 的 Windows 后端全为 -1。
+          # key 末尾的 -v4：v1 的前缀被 GNU strip 改坏过（BASERELOC 长度含零填充）；
+          # v2 的 configure 里还没有 WebView2 SDK，qtwebview 的 Windows 后端全为 -1；
+          # v4 增加 ltcg 维度：Release 是否启用 LTCG 会改变二进制，同一 commit 下切换输入不能复用旧前缀。
           # actions/cache 对已存在的 key 不会覆盖，必须换 key 才能让新配置真正落盘。
-          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-${{ matrix.config }}-${{ github.sha }}-v3
+          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-${{ matrix.config }}-${{ needs.prepare.outputs.ltcg }}-${{ github.sha }}-v4
 
   package-qt6:
     needs: [prepare, build-qt6-config]
@@ -242,13 +268,13 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.PREFIX }}\${{ matrix.compiler }}
-          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Debug-${{ github.sha }}-v3
+          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Debug-${{ needs.prepare.outputs.ltcg }}-${{ github.sha }}-v4
 
       - name: Restore Release prefix
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.PREFIX }}\${{ matrix.compiler }}
-          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Release-${{ github.sha }}-v3
+          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Release-${{ needs.prepare.outputs.ltcg }}-${{ github.sha }}-v4
 
       - name: Verify merged prefix
         shell: pwsh
@@ -299,6 +325,7 @@ jobs:
           $srcGB = [math]::Round(((Get-ChildItem -LiteralPath (Join-Path $env:PREFIX $env:COMPILER) -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)/1GB, 2)
           Write-Output "打包前检查: 安装目录 ${srcGB} GB, D: 可用 ${freeGB} GB"
           if ($freeGB -lt ($srcGB * 1.2 + 2)) { throw "D: 可用空间不足" }
+          # 单层 7z：LZMA2 压缩；artifact 与 Release 都用这同一个 7z，只解压一层
           & 7z a -t7z -mx=5 $archive (Join-Path $env:PREFIX $env:COMPILER)
           if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0; throw "打包失败" }
           $global:LASTEXITCODE = 0
@@ -307,8 +334,9 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: Qt_${{ matrix.qt_version }}-shared-debug-and-release_${{ matrix.compiler }}
+          # archive:false 原样上传 7z，artifact 名取文件名，避免 upload-artifact 再包一层 zip
           path: ${{ env.ARTIFACT }}
+          archive: false
           if-no-files-found: error
 
       - name: Publish release (tag only)
@@ -566,6 +594,7 @@ jobs:
           if ($freeGB -lt ($srcGB * 1.2 + 2)) {
             throw "D: 可用空间不足（安装目录 ${srcGB} GB，可用 ${freeGB} GB），无法创建压缩包"
           }
+          # 单层 7z：LZMA2 压缩；artifact 与 Release 都用这同一个 7z，只解压一层
           & 7z a -t7z -mx=5 $archive "$env:QT_PREFIX"
           if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0; throw "打包失败" }
           $global:LASTEXITCODE = 0
@@ -575,8 +604,9 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: Qt_${{ matrix.qt_version }}-${{ needs.prepare.outputs.linkage }}_${{ matrix.compiler }}
+          # archive:false 原样上传 7z，artifact 名取文件名，避免 upload-artifact 再包一层 zip
           path: ${{ env.ARTIFACT }}
+          archive: false
           if-no-files-found: error
 
       - name: Publish release (tag only)

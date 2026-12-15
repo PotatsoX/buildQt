@@ -32,6 +32,14 @@ on:
         options:
           - shared
           - static
+      ltcg:
+        description: "target Release 启用 LTCG/ThinLTO（默认 enabled：Qt 的 Android Clang 配置由 -Oz 切到 -O2/-O3 并做链接期优化；disabled 用于缩短构建或排查链接器问题；host 工具不启用）"
+        required: false
+        type: choice
+        default: enabled
+        options:
+          - enabled
+          - disabled
   push:
     tags:
       # 与桌面工作流（qt-desktop-*）对称：两条显式前缀，互不重叠，无需负向匹配
@@ -60,6 +68,8 @@ jobs:
       HOST_AUTO_MODULES: 'qtbase qtsvg qtdeclarative qtshadertools qttools qtscxml qtremoteobjects qtgrpc qtquick3d qtquick3dphysics qtquicktimeline qtopcua qtlottie qtcanvaspainter'
       HOST_ONLY: ${{ inputs.host_only || 'false' }}
       HOST_LINKAGE: ${{ inputs.host_linkage || 'static' }}
+      # 只在 target Release 生效；用 choice 而非 boolean，避免 inputs.ltcg 未提供或为 false 时被 || 吞掉
+      RELEASE_LTCG: ${{ inputs.ltcg || 'enabled' }}
       # 只保留 Android 构建链路所需的 host 工具（android 白名单裁剪）
       HOST_TOOLS: 'android'
       QT_ABI: ${{ inputs.abi || 'arm64-v8a' }}
@@ -665,11 +675,23 @@ jobs:
               '-android-javac-source', '17', '-android-javac-target', '17',
               '-no-feature-sql-psql', '-no-feature-sql-mysql', '-no-feature-sql-odbc', '-no-feature-sql-oci',
               '-no-feature-sql-db2', '-no-feature-sql-ibase', '-no-feature-sql-mimer',
-              '-no-feature-cups', '-no-feature-pkg-config') + $skipArgs
+              '-no-feature-cups', '-no-feature-pkg-config') + @($skipArgs | Where-Object { $_ -notin @('-ltcg', '-no-ltcg') })
+            # Release 性能与体积平衡：Qt configure 把 -ltcg 转成 CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON，
+            # NDK Clang 走 ThinLTO；同时 Qt 的 Android Clang 配置由 -Oz 切到 -O2（optimize_full 为 -O3）。
+            # skip_modules 里的 -ltcg/-no-ltcg 已剔除，只由 workflow 的 ltcg 输入决定，避免开关重复。
+            if ($env:RELEASE_LTCG -ne 'disabled') { $cfgArgs += '-ltcg' }
             $cfgLine = '"' + "$src\configure.bat" + '" ' + (($cfgArgs | ForEach-Object { if ($_ -match '\s') { "'$_'" } else { $_ } }) -join ' ')
             Set-Content -Path "$env:WORK_ROOT\target-configure.txt" -Value $cfgLine -Encoding utf8
             & "$src\configure.bat" @cfgArgs
             if ($LASTEXITCODE -ne 0) { throw "target configure 失败: $LASTEXITCODE" }
+            # 硬断言：-ltcg 若因 configure 变更被静默忽略，就在这里失败，不产出看似正常的慢包
+            if ($env:RELEASE_LTCG -ne 'disabled') {
+              $cache = Join-Path $env:TARGET_BUILD_DIR 'CMakeCache.txt'
+              $ltcgOn = (Test-Path -LiteralPath $cache) -and
+                [bool](Select-String -LiteralPath $cache -Pattern '^CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE:[^=]+=ON\s*$' -Quiet)
+              if (-not $ltcgOn) { throw 'target Release LTCG 未生效：CMakeCache 缺少 CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON' }
+              Write-Output 'target Release LTCG 已生效（CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON，NDK Clang ThinLTO）'
+            }
             $t.Stop(); "T_TARGET_CONFIGURE={0:N1}" -f $t.Elapsed.TotalSeconds | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             Write-Output '--- 磁盘(target configure 后) ---'
             Get-PSDrive D, C | Select-Object Name, @{n='FreeGB'; e={[math]::Round($_.Free / 1GB, 1)}} | Format-Table
@@ -1191,6 +1213,7 @@ jobs:
             "ABI: $env:QT_ABI",
             "host 来源: $hostMode",
             "skip 项: $env:QT_SKIP_MODULES",
+            "Release LTCG: $env:RELEASE_LTCG（只作用于 target；host 工具不启用）",
             "host 生效模块: $hostModules",
             "重定位: 绝对路径改写 $env:RELOC_PATCHES 处 / 校验 $env:RELOC_LEFT 命中",
             "SSL: runtime（QT_FEATURE_ssl=$sslFeature，未随包分发 TLS 库；头文件 openssl-$env:OPENSSL_VERSION 由 Configure($env:OPENSSL_CONFIGURE_TARGET) + util/dofile.pl 生成；" +
@@ -1253,8 +1276,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # 同时打包 target 前缀、host 前缀与 BUILD-INFO.txt：target/bin/target_qt.conf 的 HostPrefix 是相对路径
-          # （qtbase/cmake/QtQmakeHelpers.cmake:108），两个目录保持同级即可继续解析到 host 工具
+          # 单层 7z：target/host 前缀 + BUILD-INFO.txt + manifest.json 直接进同一个 7z，
+          # upload-artifact 用 archive:false 原样上传，Release 也直接发这个 7z，不再产生外层 zip。
+          # target/bin/target_qt.conf 的 HostPrefix 是相对路径（qtbase/cmake/QtQmakeHelpers.cmake:108），
+          # 两个目录在 7z 内保持同级即可继续解析到 host 工具。
+          $manifest = Join-Path $env:WORK_ROOT 'manifest.json'
+          if (-not (Test-Path -LiteralPath $manifest)) { throw 'manifest.json 缺失，无法打包' }
           foreach ($dir in @($env:TARGET_PREFIX, $env:HOST_PREFIX)) {
             $size = (Get-ChildItem $dir -Recurse -File | Measure-Object Length -Sum).Sum
             "{0}: {1:N0} MB" -f $dir, ($size / 1MB)
@@ -1262,10 +1289,9 @@ jobs:
           $archive = "$env:WORK_ROOT\qt-$env:QT_VERSION-android-$env:QT_ABI-windows-host.7z"
           Push-Location $env:WORK_ROOT
           try {
-            # -mx=9 等价 LZMA2:d256m + solid，对齐 Fs 产物的 LZMA2:28+BCJ（实测压缩率 ~9.7x vs mx=5 的 5.5x）
-            # 代价：该步骤从约 4 分钟涨到 10–15 分钟（job 级 timeout 360 分钟已够）
-            # -x! 排除 host 前缀里的缓存标记文件（它必须留在前缀中，见 Prune 步骤注释）
-            & $env:SEVEN_ZIP a -t7z -mx=9 -ms=on '-x!.cache-ok' $archive 'BUILD-INFO.txt' (Split-Path $env:TARGET_PREFIX -Leaf) (Split-Path $env:HOST_PREFIX -Leaf)
+            # -mx=9 等价 LZMA2:d256m + solid，压缩率显著高于 zip Deflate；用户只需解压这一层 7z。
+            # -xr! 递归排除 host 前缀里的缓存标记文件（它必须留在源码目录里，见 Prune 步骤注释；-x! 只匹配根层）
+            & $env:SEVEN_ZIP a -t7z -mx=9 -ms=on '-xr!.cache-ok' $archive 'BUILD-INFO.txt' 'manifest.json' (Split-Path $env:TARGET_PREFIX -Leaf) (Split-Path $env:HOST_PREFIX -Leaf)
             if ($LASTEXITCODE -ne 0) { throw '7z 打包失败' }
           } finally {
             Pop-Location
@@ -1279,11 +1305,10 @@ jobs:
         if: env.HOST_ONLY != 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: qt-${{ env.QT_VERSION }}-android-${{ env.QT_ABI }}-windows-host
-          path: |
-            D:\qt\qt-${{ env.QT_VERSION }}-android-${{ env.QT_ABI }}-windows-host.7z
-            D:\qt\manifest.json
-          compression-level: 0
+          # archive:false 原样上传单个 7z（manifest.json 已打进包内），artifact 名取文件名，不再生成外层 zip
+          path: D:\qt\qt-${{ env.QT_VERSION }}-android-${{ env.QT_ABI }}-windows-host.7z
+          archive: false
+          if-no-files-found: error
           retention-days: 14
 
       - name: Publish release (tag only)
