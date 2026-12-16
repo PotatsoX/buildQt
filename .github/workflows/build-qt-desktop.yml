@@ -26,14 +26,6 @@ on:
         options:
           - shared-debug-and-release
           - static-release
-      ltcg:
-        description: "Qt6 shared Release 启用 LTCG（MSVC /GL + /LTCG，MinGW LTO；Debug 不受影响；static-release 与 Qt5 不启用）；disabled 可缩短构建时间或排查链接问题"
-        required: false
-        type: choice
-        default: enabled
-        options:
-          - enabled
-          - disabled
       skip_modules:
         description: "要跳过的模块与特性（空格分隔）：模块名走 -skip，以 - 开头的原样传给 configure（仅 Qt6 生效）。默认沿用 Android 流程调过的集合，让完整构建能在 6 小时 job 上限内完成"
         required: false
@@ -60,7 +52,6 @@ jobs:
       linkage: ${{ steps.plan.outputs.linkage }}
       skip_modules: ${{ steps.plan.outputs.skip_modules }}
       make_examples_tests: ${{ steps.plan.outputs.make_examples_tests }}
-      ltcg: ${{ steps.plan.outputs.ltcg }}
     steps:
       - name: Compute build matrix
         id: plan
@@ -92,8 +83,6 @@ jobs:
           echo "linkage=${{ inputs.linkage || 'shared-debug-and-release' }}" >> "$GITHUB_OUTPUT"
           echo "skip_modules=${{ inputs.skip_modules || 'qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoap qtwebchannel -no-feature-spatialaudio -no-feature-tiff -no-feature-sql-psql -no-feature-sql-mysql -no-feature-sql-odbc -no-feature-sql-oci -no-feature-sql-db2 -no-feature-sql-ibase -no-feature-sql-mimer -no-feature-cups -no-feature-pkg-config' }}" >> "$GITHUB_OUTPUT"
           echo "make_examples_tests=${{ inputs.make_examples_tests || false }}" >> "$GITHUB_OUTPUT"
-          # 用 choice 而非 boolean，tag 推送（inputs 为空）与显式 disabled 两种情况都不会误判
-          echo "ltcg=${{ inputs.ltcg || 'enabled' }}" >> "$GITHUB_OUTPUT"
           echo "Build plan: $(echo "$SELECTED" | jq -c .)"
 
   # Qt6 shared-debug-and-release：Debug / Release 各占一个 job，在两个 runner 上并行编译，
@@ -116,7 +105,6 @@ jobs:
       PLATFORM_SPEC: ${{ matrix.platform }}
       SKIP_MODULES: ${{ needs.prepare.outputs.skip_modules }}
       MAKE_EXAMPLES_TESTS: ${{ needs.prepare.outputs.make_examples_tests }}
-      RELEASE_LTCG: ${{ needs.prepare.outputs.ltcg }}
       WORK_ROOT: D:\qt-desktop
       ARCHIVE_DIR: D:\qt-desktop\archives
       SRC_ROOT: D:\qt-desktop\src
@@ -172,12 +160,11 @@ jobs:
           $cfg = @('-opensource', '-confirm-license', '-prefix', $prefix, '-platform', $env:PLATFORM_SPEC, '-opengl', 'desktop')
           if ($env:CONFIG -eq 'Debug') { $cfg += '-debug' } else { $cfg += '-release' }
           if ($env:MAKE_EXAMPLES_TESTS -ne 'true') { $cfg += @('-nomake', 'examples', '-nomake', 'tests') }
-          # skip_modules 里的 -ltcg/-no-ltcg 统一剔除，LTCG 只由 workflow 的 ltcg 输入决定，避免开关重复
+          # 桌面不启用 LTCG：MSVC 14.52 + Qt 6.12.1 开启后 particleshadergen 运行期 0xC0000005，
+          # MinGW 15.1 下 CMake 的 IPO 链接行缺少 -flto 导致 syncqt 等工具链接失败。
+          # skip_modules 里的 -ltcg/-no-ltcg 一律忽略，避免绕过这里关闭的优化开关。
           $cfg += @($featureArgs | Where-Object { $_ -notin @('-ltcg', '-no-ltcg') })
           $cfg += $skipArgs
-          # Release 性能优化：-ltcg 由 Qt configure 转成 CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON，
-          # MSVC 走 /GL+/LTCG，MinGW 走 GCC LTO；只在 Release job 追加，Debug 保持可调试性。
-          if ($env:CONFIG -eq 'Release' -and $env:RELEASE_LTCG -ne 'disabled') { $cfg += '-ltcg' }
 
           New-Item -ItemType Directory -Force -Path $env:BUILD_DIR | Out-Null
           Push-Location $env:BUILD_DIR
@@ -187,14 +174,6 @@ jobs:
             Write-Output "configure: $cfgLine"
             & (Join-Path $env:QT_SRC 'configure.bat') @cfg
             if ($LASTEXITCODE -ne 0) { throw "Qt6 configure 失败 ($env:CONFIG)" }
-            # 硬断言：-ltcg 若因 configure 变更被静默忽略，就在编译前失败，不产出看似正常的慢包
-            if ($env:CONFIG -eq 'Release' -and $env:RELEASE_LTCG -ne 'disabled') {
-              $cache = Join-Path $env:BUILD_DIR 'CMakeCache.txt'
-              $ltcgOn = (Test-Path -LiteralPath $cache) -and
-                [bool](Select-String -LiteralPath $cache -Pattern '^CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE:[^=]+=ON\s*$' -Quiet)
-              if (-not $ltcgOn) { throw "Qt6 Release LTCG 未生效：CMakeCache 缺少 CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON ($env:CONFIG)" }
-              Write-Output "Qt6 Release LTCG 已生效（CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON）"
-            }
             & cmake --build . --parallel
             if ($LASTEXITCODE -ne 0) { throw "Qt6 编译失败 ($env:CONFIG)" }
             & "$env:GITHUB_WORKSPACE\scripts\ensure-qmltypes.ps1" -BuildDir $env:BUILD_DIR
@@ -229,19 +208,18 @@ jobs:
             Pop-Location
             $global:LASTEXITCODE = 0
           }
-          $ltcgInfo = if ($env:CONFIG -eq 'Release') { $env:RELEASE_LTCG } else { 'off（Debug 不启用）' }
-          $info = @("Config: $env:CONFIG", "Qt version: $env:QT_VERSION", "Compiler: $env:COMPILER", "LTCG: $ltcgInfo", "Configure: $(Get-Content "$env:WORK_ROOT\configure-command.txt" -Raw)")
+          $info = @("Config: $env:CONFIG", "Qt version: $env:QT_VERSION", "Compiler: $env:COMPILER", "Configure: $(Get-Content "$env:WORK_ROOT\configure-command.txt" -Raw)")
           $info | Out-File -FilePath (Join-Path $prefix "BUILD-INFO-$($env:CONFIG).txt") -Encoding utf8
 
       - name: Cache single-config prefix
         uses: actions/cache@v6
         with:
           path: ${{ env.PREFIX }}\${{ matrix.compiler }}
-          # key 末尾的 -v4：v1 的前缀被 GNU strip 改坏过（BASERELOC 长度含零填充）；
+          # key 末尾的 -v6：v1 的前缀被 GNU strip 改坏过（BASERELOC 长度含零填充）；
           # v2 的 configure 里还没有 WebView2 SDK，qtwebview 的 Windows 后端全为 -1；
-          # v4 增加 ltcg 维度：Release 是否启用 LTCG 会改变二进制，同一 commit 下切换输入不能复用旧前缀。
+          # v4/v5 曾加入 ltcg 维度；桌面现已完全取消 LTCG，v6 去掉该维度并重新生成前缀。
           # actions/cache 对已存在的 key 不会覆盖，必须换 key 才能让新配置真正落盘。
-          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-${{ matrix.config }}-${{ needs.prepare.outputs.ltcg }}-${{ github.sha }}-v4
+          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-${{ matrix.config }}-${{ github.sha }}-v6
 
   package-qt6:
     needs: [prepare, build-qt6-config]
@@ -268,13 +246,13 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.PREFIX }}\${{ matrix.compiler }}
-          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Debug-${{ needs.prepare.outputs.ltcg }}-${{ github.sha }}-v4
+          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Debug-${{ github.sha }}-v6
 
       - name: Restore Release prefix
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.PREFIX }}\${{ matrix.compiler }}
-          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Release-${{ needs.prepare.outputs.ltcg }}-${{ github.sha }}-v4
+          key: qt-desktop-prefix-${{ matrix.qt_version }}-${{ matrix.compiler }}-Release-${{ github.sha }}-v6
 
       - name: Verify merged prefix
         shell: pwsh
@@ -329,6 +307,230 @@ jobs:
           & 7z a -t7z -mx=5 $archive (Join-Path $env:PREFIX $env:COMPILER)
           if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0; throw "打包失败" }
           $global:LASTEXITCODE = 0
+          "ARTIFACT=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          # archive:false 原样上传 7z，artifact 名取文件名，避免 upload-artifact 再包一层 zip
+          path: ${{ env.ARTIFACT }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish release (tag only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: ${{ env.ARTIFACT }}
+          generate_release_notes: true
+
+  # Qt6 文档：独立 job 生成全量 HTML 文档（含 qtdoc），与二进制构建并行，不占用 build-qt6-config 的 6 小时额度。
+  # 文档由 qdoc 直接解析源码/头文件生成，不依赖已安装前缀；qdoc 需要 libclang（Qt 6.8+ 要求 >= 17），
+  # runner 未装 LLVM 时 QT_FEATURE_qdoc 为 OFF，因此这里下载 Qt CI 同款预编译 libclang 20.1.0，
+  # 在独立构建树里只构建 html_docs 目标（Ninja 会自动编译 qdoc 及其依赖的少量 Qt 库）。
+  build-qt6-docs:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.linkage == 'shared-debug-and-release' && needs.prepare.outputs.qt6_targets != '[]' }}
+    name: ${{ matrix.target }} / docs
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.qt6_targets) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    env:
+      QT_VERSION: ${{ matrix.qt_version }}
+      COMPILER: ${{ matrix.compiler }}
+      TOOLCHAIN: ${{ matrix.toolchain }}
+      PLATFORM_SPEC: ${{ matrix.platform }}
+      SKIP_MODULES: ${{ needs.prepare.outputs.skip_modules }}
+      MAKE_EXAMPLES_TESTS: ${{ needs.prepare.outputs.make_examples_tests }}
+      WORK_ROOT: D:\qt-desktop
+      ARCHIVE_DIR: D:\qt-desktop\archives
+      SRC_ROOT: D:\qt-desktop\src
+      TOOLS_DIR: D:\qt-desktop\tools
+      DOCS_BUILD: D:\qt-desktop\docs-build
+      DOCS_OUT: D:\qt-desktop\docs-output
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Cache Qt source archive
+        uses: actions/cache@v6
+        with:
+          path: D:\qt-desktop\archives
+          key: qt-desktop-src-${{ matrix.qt_version }}-v1
+
+      - name: Setup Python 3.11.9
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11.9"
+          architecture: x64
+
+      - name: Set up build toolchain (CMake / Ninja / Perl / MinGW / MSVC / 源码)
+        uses: ./.github/actions/setup-qt-toolchain
+        with:
+          toolchain: ${{ matrix.toolchain }}
+
+      - name: Install prebuilt libclang (QDoc dependency)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 版本与 Qt CI 对齐（20.1.0），MSVC 与 MinGW 必须使用各自工具链构建的包
+          $ver = '20.1.0'
+          $spec = if ($env:TOOLCHAIN -eq 'msvc') {
+            @{ Name = "libclang-llvmorg-$ver-windows-vs2022_64.7z"; Sha1 = '60c840e627b5bb03663f00db17bf249b37936428' }
+          } else {
+            @{ Name = "libclang-llvmorg-$ver-windows-mingw_64.7z"; Sha1 = '2180859572dd6ad2029ecffffcc785cba334e037' }
+          }
+          $archive = Join-Path $env:TOOLS_DIR $spec.Name
+          $dest = Join-Path $env:TOOLS_DIR 'libclang'
+          $clangConfig = Join-Path $dest 'lib\cmake\clang\ClangConfig.cmake'
+          if (-not (Test-Path -LiteralPath $clangConfig)) {
+            if (-not (Test-Path -LiteralPath $archive)) {
+              $url = "https://download.qt.io/development_releases/prebuilt/libclang/qt/$($spec.Name)"
+              Write-Output "下载 libclang $ver ($($spec.Name))"
+              curl.exe -L --fail --retry 5 --retry-delay 10 --max-time 1800 -o $archive $url
+              if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0; throw "libclang 下载失败: $url" }
+            }
+            $sha1 = (Get-FileHash -LiteralPath $archive -Algorithm SHA1).Hash.ToLowerInvariant()
+            if ($sha1 -ne $spec.Sha1) { throw "libclang SHA1 不匹配: $sha1 != $($spec.Sha1)" }
+            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+            # 官方 7z 根目录即 libclang/，解压到 TOOLS_DIR 后得到 TOOLS_DIR\libclang
+            & 7z x -y "-o$env:TOOLS_DIR" $archive | Out-Null
+            if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0; throw 'libclang 解压失败' }
+            $global:LASTEXITCODE = 0
+          }
+          if (-not (Test-Path -LiteralPath $clangConfig)) {
+            throw "libclang 目录异常（缺少 lib\cmake\clang\ClangConfig.cmake）: $dest"
+          }
+          # FindWrapLibClang.cmake 通过 LLVM_INSTALL_DIR 定位；qdoc 运行期还需要 libclang\bin 下的 DLL
+          "LLVM_INSTALL_DIR=$dest" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $dest 'bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+          Write-Output "libclang 就绪: $dest"
+
+      - name: Configure / build Qt 6 HTML docs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $skipArgs = @()
+          $featureArgs = @()
+          foreach ($m in ($env:SKIP_MODULES -split '[\s,]+' | Where-Object { $_ })) {
+            if ($m.StartsWith('-')) { $featureArgs += $m; continue }
+            if (-not (Test-Path (Join-Path $env:QT_SRC $m))) { continue }
+            $skipArgs += @('-skip', $m)
+          }
+          if ($env:TOOLCHAIN -eq 'mingw') {
+            foreach ($m in @('qtwebengine', 'qtwebview')) {
+              if (@($env:SKIP_MODULES -split '[\s,]+') -notcontains $m) { $skipArgs += @('-skip', $m) }
+            }
+          }
+          $cfg = @('-opensource', '-confirm-license', '-prefix', (Join-Path $env:WORK_ROOT 'docs-install'), '-platform', $env:PLATFORM_SPEC, '-opengl', 'desktop', '-release')
+          if ($env:MAKE_EXAMPLES_TESTS -ne 'true') { $cfg += @('-nomake', 'examples', '-nomake', 'tests') }
+          $cfg += @($featureArgs | Where-Object { $_ -notin @('-ltcg', '-no-ltcg') })
+          $cfg += $skipArgs
+
+          New-Item -ItemType Directory -Force -Path $env:DOCS_BUILD | Out-Null
+          Push-Location $env:DOCS_BUILD
+          try {
+            $cfgLine = ($cfg | ForEach-Object { '"' + $_ + '"' }) -join ' '
+            "configure: $cfgLine" | Out-File -FilePath "$env:WORK_ROOT\docs-configure-command.txt" -Encoding utf8
+            Write-Output "configure: $cfgLine"
+            & (Join-Path $env:QT_SRC 'configure.bat') @cfg
+            if ($LASTEXITCODE -ne 0) { throw 'Qt6 docs configure 失败' }
+            # 硬断言：libclang 未被识别时 QT_FEATURE_qdoc 会是 OFF，提前失败避免白跑一次完整构建
+            $cache = Join-Path $env:DOCS_BUILD 'CMakeCache.txt'
+            $qdocOn = (Test-Path -LiteralPath $cache) -and
+              [bool](Select-String -LiteralPath $cache -Pattern '^QT_FEATURE_qdoc:[^=]+=ON\s*$' -Quiet)
+            if (-not $qdocOn) {
+              throw 'QDoc 未启用：CMakeCache 缺少 QT_FEATURE_qdoc=ON（检查 LLVM_INSTALL_DIR / libclang 版本）'
+            }
+            Write-Output 'QDoc 已启用（QT_FEATURE_qdoc=ON）'
+            & cmake --build . --target html_docs --parallel
+            if ($LASTEXITCODE -ne 0) { throw 'Qt6 文档生成失败（html_docs）' }
+          } finally {
+            Pop-Location
+            $global:LASTEXITCODE = 0
+          }
+          $docRoot = Join-Path $env:DOCS_BUILD 'doc'
+          if (-not (Test-Path -LiteralPath (Join-Path $docRoot 'qtdoc\index.html'))) {
+            throw "文档产物缺失: $docRoot\qtdoc\index.html"
+          }
+          Get-ChildItem -LiteralPath $docRoot -Directory | Select-Object -ExpandProperty Name | Sort-Object | Write-Output
+
+      - name: Free disk space before packaging
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Show-FreeSpace([string]$stage) {
+            $d = Get-PSDrive D
+            Write-Output "[$stage] D: free $([math]::Round($d.Free/1GB,2)) GB / used $([math]::Round($d.Used/1GB,2)) GB"
+          }
+          function Remove-Tree([string]$dir) {
+            if (-not (Test-Path -LiteralPath $dir)) { return }
+            Write-Output "removing $dir"
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $dir) {
+              # 构建目录里常有超过 MAX_PATH 的嵌套路径；robocopy 空目录镜像比 Remove-Item 更可靠
+              $empty = Join-Path $env:WORK_ROOT '__empty'
+              New-Item -ItemType Directory -Force -Path $empty | Out-Null
+              & robocopy $empty $dir /MIR /NFL /NDL /NJH /NJS /NP /R:0 /W:0 | Out-Null
+              $global:LASTEXITCODE = 0
+              Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $dir) { Write-Warning "无法删除 $dir；磁盘空间可能仍然不足" }
+          }
+          Show-FreeSpace 'before cleanup'
+          # 先把生成好的 doc 目录移出构建树，再清理构建树/源码/libclang，避免 7z 时 D: 空间不足
+          New-Item -ItemType Directory -Force -Path $env:DOCS_OUT | Out-Null
+          $docSrc = Join-Path $env:DOCS_BUILD 'doc'
+          $docDst = Join-Path $env:DOCS_OUT 'doc'
+          if (Test-Path -LiteralPath $docDst) { Remove-Item -LiteralPath $docDst -Recurse -Force }
+          Move-Item -LiteralPath $docSrc -Destination $docDst
+          foreach ($dir in @($env:DOCS_BUILD, $env:QT_SRC, (Join-Path $env:TOOLS_DIR 'libclang'))) {
+            Remove-Tree $dir
+          }
+          foreach ($pattern in @('*.zip', '*.7z')) {
+            Get-ChildItem -Path $env:TOOLS_DIR -Filter $pattern -File -ErrorAction SilentlyContinue |
+              Remove-Item -Force -ErrorAction SilentlyContinue
+          }
+          $info = @(
+            "Qt version: $env:QT_VERSION",
+            "Target: $env:COMPILER",
+            "Toolchain: $env:TOOLCHAIN",
+            "Docs: html_docs (all enabled modules, including qtdoc)",
+            "Configure: $(Get-Content "$env:WORK_ROOT\docs-configure-command.txt" -Raw)"
+          )
+          $info | Out-File -FilePath (Join-Path $env:DOCS_OUT 'BUILD-INFO.txt') -Encoding utf8
+          Show-FreeSpace 'after cleanup'
+          $global:LASTEXITCODE = 0
+
+      - name: Package docs artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outdir = Join-Path $env:WORK_ROOT 'artifacts'
+          New-Item -ItemType Directory -Force -Path $outdir | Out-Null
+          $name = "Qt_${env:QT_VERSION}-docs_${env:COMPILER}.7z"
+          $archive = Join-Path $outdir $name
+          $freeGB = [math]::Round((Get-PSDrive D).Free/1GB, 2)
+          $srcGB = [math]::Round(((Get-ChildItem -LiteralPath $env:DOCS_OUT -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)/1GB, 2)
+          Write-Output "打包前检查: 文档目录 ${srcGB} GB, D: 可用 ${freeGB} GB"
+          if ($freeGB -lt ($srcGB * 0.8 + 2)) {
+            throw "D: 可用空间不足（文档目录 ${srcGB} GB，可用 ${freeGB} GB），无法创建压缩包"
+          }
+          # 单层 7z：在 docs-output 目录内打包相对路径，解压即得 doc\ 与 BUILD-INFO.txt
+          Push-Location $env:DOCS_OUT
+          try {
+            & 7z a -t7z -mx=5 $archive 'doc' 'BUILD-INFO.txt'
+            if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0; throw "打包失败" }
+          } finally {
+            Pop-Location
+          }
+          $global:LASTEXITCODE = 0
+          Get-Item -LiteralPath $archive | Select-Object FullName, @{n='SizeGB';e={[math]::Round($_.Length/1GB,2)}} | Format-List
           "ARTIFACT=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Upload artifact
