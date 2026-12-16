@@ -8,7 +8,7 @@
 | 流水线 | 内容 | 产物 |
 |---|---|---|
 | `build-qt-android` | Android 版 Qt（NDK 交叉编译）+ 同轮自建的 Windows host 工具 | `qt-<ver>-android-<abi>-windows-host.7z`（target + host 双前缀 + manifest） |
-| `build-qt-desktop` | Windows 桌面版 Qt，Qt5/Qt6 × MSVC/MinGW 共 4 个组合；Qt6 另起独立 job 并行生成 HTML 文档 | `Qt_<ver>-<linkage>_<compiler>.7z`；`Qt_<ver>-docs_<compiler>.7z` |
+| `build-qt-desktop` | Windows 桌面版 Qt，Qt5/Qt6 × MSVC/MinGW 共 4 个组合；Qt6 另起独立 job 并行生成 HTML + QCH 文档，也可用 `docs_only` 单独只生成文档 | `Qt_<ver>-<linkage>_<compiler>.7z`；`Qt_<ver>-docs_<compiler>.7z` |
 
 > 本仓库只构建 Qt 前缀，不构建、不签名 APK；APK 打包属于使用方的 `androiddeployqt + Gradle` 流程。
 
@@ -125,7 +125,8 @@ qtquick3d qtquick3dphysics qtquicktimeline qtopcua qtlottie qtcanvaspainter
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `build_all` | `false` | `true` 时构建全部 4 个组合（`fail-fast: false`）；推 `qt-desktop-*` tag 时自动全量 |
-| `target` | `qt6-mingw1510_64` | 单个组合；`build_all=true` 时忽略 |
+| `docs_only` | `false` | `true` 时只运行 `build-qt6-docs`，生成并打包 HTML + qch 文档，跳过所有二进制构建/打包；仅支持 Qt6 目标（选 Qt5 目标会在 `prepare` 报错），与 `build_all=true` 同用时只生成两个 Qt6 目标的文档 |
+| `target` | `qt6-msvc2026_64` | 单个组合；`build_all=true` 时忽略 |
 | `linkage` | `shared-debug-and-release` | Qt5 用 `-shared -debug-and-release`；Qt6 拆成 Debug/Release 两个并行 job；`static-release` 走单 job |
 | `skip_modules` | 见下 | 仅 Qt6 生效；默认值沿用 Android 的调优集合。注意 6.12.1 官方未发布 qtwebengine 源码包，该模块实际不会参与构建 |
 | `make_examples_tests` | `false` | 默认加 `-nomake examples -nomake tests` |
@@ -142,7 +143,7 @@ qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoa
 `prepare`（ubuntu-latest）算出矩阵，然后：
 
 - **Qt6 shared**：`build-qt6-config` 对每个 Qt6 目标生成 Debug / Release 两个 job，**并行**在各自 runner 上跑：复合 action `.github/actions/setup-qt-toolchain` 装工具链（MSVC 目标额外装 WebView2 SDK）→ `configure -debug` 或 `-release`（单配置；桌面不启用 LTCG，`skip_modules` 里的 `-ltcg`/`-no-ltcg` 一律忽略）→ build → `cmake --install` 到 `D:\qt-desktop\install\<compiler>` → `scripts/verify-pe-reloc.ps1` 断言 → 存缓存 `qt-desktop-prefix-<ver>-<compiler>-<config>-<sha>-v6`。随后 `package-qt6` 把两份缓存还原到同一前缀，校验 `Qt6Core.dll` / `Qt6Cored.dll` 双存在，写 `qt.conf` 与合并的 `BUILD-INFO.txt`，用 `7z a -t7z -mx=5` 打成单个 7z；artifact 用 `archive: false` 原样上传，Release 直接发这个 7z。
-- **Qt6 文档**：`build-qt6-docs` 与二进制构建**并行**（仅 `shared-debug-and-release` 触发，每个 Qt6 目标一个 job）：安装工具链与源码 → 下载并 SHA1 校验 Qt CI 同款预编译 libclang 20.1.0（MSVC 用 `windows-vs2022_64`，MinGW 用 `windows-mingw_64`），设 `LLVM_INSTALL_DIR` 并把 `libclang\bin` 加入 PATH → 在独立构建树 `D:\qt-desktop\docs-build` 以 `-release` 重新 configure，硬断言 `QT_FEATURE_qdoc=ON` → `cmake --build . --target html_docs --parallel`（Ninja 会自动编译 qdoc 及其依赖的少量 Qt 库，随后 qdoc 为所有已启用模块生成 HTML 文档）→ 断言 `doc\qtdoc\index.html` 存在 → 移出 `doc\` 并清理构建树/源码/libclang → `7z a -t7z -mx=5` 打包 `doc\` 与 `BUILD-INFO.txt` 为 `Qt_<ver>-docs_<compiler>.7z`，artifact 用 `archive: false` 上传，tag 时同样发布到 Release。
+- **Qt6 文档**：`build-qt6-docs` 与二进制构建**并行**（`shared-debug-and-release` 或 `docs_only=true` 时触发，每个 Qt6 目标一个 job）：安装工具链与源码 → 下载并 SHA1 校验 Qt CI 同款预编译 libclang 20.1.0（MSVC 用 `windows-vs2022_64`，MinGW 用 `windows-mingw_64`），设 `LLVM_INSTALL_DIR` 并把 `libclang\bin` 加入 PATH → 在独立构建树 `D:\qt-desktop\docs-build` 以 `-release` 重新 configure，硬断言 `QT_FEATURE_qdoc=ON` → `cmake --build . --target html_docs qch_docs --parallel`（Ninja 会自动编译 qdoc / qhelpgenerator 及其依赖的少量 Qt 库；qdoc 为所有已启用模块生成 HTML，qhelpgenerator 再把各模块的 `.qhp` 转成 `.qch`）→ 断言 `doc\qtdoc\index.html`、`doc\qtdoc.qch` 及根目录至少一个 `.qch` → 移出 `doc\`（含各模块 HTML 子目录与根目录 `*.qch`）并清理构建树/源码/libclang → `7z a -t7z -mx=5` 打包 `doc\` 与 `BUILD-INFO.txt` 为 `Qt_<ver>-docs_<compiler>.7z`，artifact 用 `archive: false` 上传，tag 时同样发布到 Release。`docs_only=true` 时 `build-qt6-config` / `package-qt6` / `build` 全部跳过，只跑这一个 job。
 - **Qt5 与 `static-release`**：单 job 走 legacy 流程（qmake 或 CMake → build → install → 清理 → 打包），Qt6 static 用 `cmake --build . --parallel` + `ninja install` 并写 `bin/qt.conf`。
 
 拆 job 的理由：6 小时限制按 **job** 计而不是按 workflow 计。`-debug-and-release` 在多配置生成器下只是把两个配置塞进同一个构建树，总工作量不变，4 vCPU 上仍会超时；两个 runner 各编一个配置，墙钟降到约 3 小时。前缀用 `actions/cache` 在 job 间传递（artifact 免费额度 500 MB 装不下）。
@@ -158,7 +159,7 @@ qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoa
 - QtWebView 是精简封装（`url`/`loadHtml`/`runJavaScript`/4 个 settings），WebView2 只是补后端，不提供 `QWebEngineView` 的请求拦截、JS 注入、DevTools 等能力；要这些仍需 QtWebEngine。
 - Qt 5.15.19 + MSVC 2026 不是官方支持组合（Qt 5.15 官方到 MSVC 2019），遇编译错误请改用 `qt5-mingw810_64`。
 - **桌面不启用 LTCG**：MSVC 14.52 + Qt 6.12.1 开启后 `particleshadergen.exe` 运行期 0xC0000005；MinGW 15.1 + CMake 4.3.2 下编译带 `-flto=auto -fno-fat-lto-objects` 但链接行缺少 `-flto`，`syncqt.exe` 等工具报 `plugin needed to handle lto object` / `undefined reference to WinMain`。因此桌面工作流完全移除了 `ltcg` 输入与相关逻辑，`skip_modules` 里的 `-ltcg`/`-no-ltcg` 也会被忽略。
-- **文档 job 依赖 libclang**：Qt 6.8+ 的 qdoc 需要 libclang >= 17，且 Windows 上 libclang 只能配合 Release 构建（`build-qt6-docs` 固定 `-release`）。该 job 会重新 configure 并编译 qdoc 依赖的少量 Qt 库（不是完整构建），且生成全部已启用模块的 HTML 文档，耗时通常在 1.5–3 小时，独立于二进制构建并行执行。
+- **文档 job 依赖 libclang**：Qt 6.8+ 的 qdoc 需要 libclang >= 17，且 Windows 上 libclang 只能配合 Release 构建（`build-qt6-docs` 固定 `-release`）。该 job 会重新 configure 并编译 qdoc / qhelpgenerator 依赖的少量 Qt 库（不是完整构建），生成全部已启用模块的 HTML 文档与 qch（qch 是在 HTML 生成后由 qhelpgenerator 逐个转换 `.qhp`，通常只多几分钟），整体耗时通常在 1.5–3 小时，独立于二进制构建并行执行；用 `docs_only=true` 可以单独重跑文档而不重编二进制。
 - 所有可选 `curl` 下载后都清零 `$LASTEXITCODE`，避免 404（如缺失的 md5sums）让步骤误判失败。
 
 ## 发布 Release
@@ -205,7 +206,10 @@ host 前缀只提供工具，按 Android 构建链路白名单裁剪过（`desig
 
 ### 桌面文档产物
 
-`Qt_<ver>-docs_<compiler>.7z` 解压得到 `doc\` 与 `BUILD-INFO.txt`，浏览器打开 `doc\qtdoc\index.html` 即可离线浏览（`doc\` 下同时包含各已启用模块的 HTML 文档）。文档由 `html_docs` 目标生成，不含 `.qch`。
+`Qt_<ver>-docs_<compiler>.7z` 解压得到 `doc\` 与 `BUILD-INFO.txt`：
+
+- **HTML**：`doc\<模块>\` 下为各已启用模块的 HTML 文档，浏览器打开 `doc\qtdoc\index.html` 即可离线浏览。
+- **QCH**：`doc\*.qch`（与模块子目录并列，如 `doc\qtdoc.qch`、`doc\qtcore.qch`）为 Qt Help 文档，由 `qch_docs` 目标用 `qhelpgenerator` 从各模块 `.qhp` 生成。在 Qt Creator 中「工具 → 选项 → 帮助 → 文档」添加这些 qch，或在 Qt Assistant 中打开，即可按索引/目录搜索阅读；`doc\<模块>\*.qhp` 只是生成 qch 的中间工程文件，不能单独当文档用。
 
 ### 下游如何用 TLS
 

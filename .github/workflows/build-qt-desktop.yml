@@ -8,11 +8,16 @@ on:
         required: false
         type: boolean
         default: false
+      docs_only:
+        description: "只生成 Qt6 文档（HTML + qch，含 qtdoc），跳过所有二进制构建与打包；仅支持 Qt6 目标"
+        required: false
+        type: boolean
+        default: false
       target:
-        description: "构建目标（Qt 版本 + 编译器）"
+        description: "构建目标（Qt 版本 + 编译器），默认 Qt 6.12.1 MSVC 2026"
         required: false
         type: choice
-        default: "qt6-mingw1510_64"
+        default: "qt6-msvc2026_64"
         options:
           - qt5-msvc2026_64
           - qt5-mingw810_64
@@ -50,6 +55,7 @@ jobs:
       qt6_matrix: ${{ steps.plan.outputs.qt6_matrix }}
       qt6_targets: ${{ steps.plan.outputs.qt6_targets }}
       linkage: ${{ steps.plan.outputs.linkage }}
+      docs_only: ${{ steps.plan.outputs.docs_only }}
       skip_modules: ${{ steps.plan.outputs.skip_modules }}
       make_examples_tests: ${{ steps.plan.outputs.make_examples_tests }}
     steps:
@@ -68,19 +74,32 @@ jobs:
           if [ "${{ github.ref_type }}" = "tag" ] || [ "${{ inputs.build_all }}" = "true" ]; then
             SELECTED="$TARGETS"
           else
-            SELECTED=$(echo "$TARGETS" | jq -c --arg t "${{ inputs.target || 'qt6-mingw1510_64' }}" 'map(select(.target == $t))')
+            SELECTED=$(echo "$TARGETS" | jq -c --arg t "${{ inputs.target || 'qt6-msvc2026_64' }}" 'map(select(.target == $t))')
           fi
           if [ "$(echo "$SELECTED" | jq 'length')" -eq 0 ]; then
             echo "Unknown target" >&2
             exit 1
           fi
+          DOCS_ONLY="${{ inputs.docs_only || false }}"
+          if [ "$DOCS_ONLY" = "true" ]; then
+            SELECTED=$(echo "$SELECTED" | jq -c 'map(select(.qt_major == "6.12"))')
+            if [ "$(echo "$SELECTED" | jq 'length')" -eq 0 ]; then
+              echo "docs_only 仅支持 Qt6 目标（qt6-msvc2026_64 / qt6-mingw1510_64）" >&2
+              exit 1
+            fi
+          fi
           QT6_TARGETS=$(echo "$SELECTED" | jq -c 'map(select(.qt_major == "6.12"))')
           QT6_MATRIX=$(echo "$QT6_TARGETS" | jq -c '[.[] as $t | ($t + {config: "Debug"}), ($t + {config: "Release"})]')
-          LEGACY=$(echo "$SELECTED" | jq -c --arg link "${{ inputs.linkage || 'shared-debug-and-release' }}" 'map(select(.qt_major != "6.12" or $link != "shared-debug-and-release"))')
+          if [ "$DOCS_ONLY" = "true" ]; then
+            LEGACY='[]'
+          else
+            LEGACY=$(echo "$SELECTED" | jq -c --arg link "${{ inputs.linkage || 'shared-debug-and-release' }}" 'map(select(.qt_major != "6.12" or $link != "shared-debug-and-release"))')
+          fi
           echo "qt6_targets=$QT6_TARGETS" >> "$GITHUB_OUTPUT"
           echo "qt6_matrix=$QT6_MATRIX" >> "$GITHUB_OUTPUT"
           echo "legacy_matrix=$LEGACY" >> "$GITHUB_OUTPUT"
           echo "linkage=${{ inputs.linkage || 'shared-debug-and-release' }}" >> "$GITHUB_OUTPUT"
+          echo "docs_only=$DOCS_ONLY" >> "$GITHUB_OUTPUT"
           echo "skip_modules=${{ inputs.skip_modules || 'qtgrpc qtserialbus qtopcua qtremoteobjects qtactiveqt qtwayland qttasktree qtcoap qtwebchannel -no-feature-spatialaudio -no-feature-tiff -no-feature-sql-psql -no-feature-sql-mysql -no-feature-sql-odbc -no-feature-sql-oci -no-feature-sql-db2 -no-feature-sql-ibase -no-feature-sql-mimer -no-feature-cups -no-feature-pkg-config' }}" >> "$GITHUB_OUTPUT"
           echo "make_examples_tests=${{ inputs.make_examples_tests || false }}" >> "$GITHUB_OUTPUT"
           echo "Build plan: $(echo "$SELECTED" | jq -c .)"
@@ -89,7 +108,7 @@ jobs:
   # 每个 job 远低于 6 小时上限；产物前缀用 actions/cache 传给 package-qt6 合并打包。
   build-qt6-config:
     needs: prepare
-    if: ${{ needs.prepare.outputs.linkage == 'shared-debug-and-release' && needs.prepare.outputs.qt6_matrix != '[]' }}
+    if: ${{ needs.prepare.outputs.docs_only != 'true' && needs.prepare.outputs.linkage == 'shared-debug-and-release' && needs.prepare.outputs.qt6_matrix != '[]' }}
     name: ${{ matrix.target }} / ${{ matrix.config }}
     strategy:
       fail-fast: false
@@ -223,7 +242,7 @@ jobs:
 
   package-qt6:
     needs: [prepare, build-qt6-config]
-    if: ${{ needs.prepare.outputs.linkage == 'shared-debug-and-release' && needs.prepare.outputs.qt6_targets != '[]' }}
+    if: ${{ needs.prepare.outputs.docs_only != 'true' && needs.prepare.outputs.linkage == 'shared-debug-and-release' && needs.prepare.outputs.qt6_targets != '[]' }}
     name: ${{ matrix.target }} / package
     strategy:
       fail-fast: false
@@ -324,13 +343,14 @@ jobs:
           files: ${{ env.ARTIFACT }}
           generate_release_notes: true
 
-  # Qt6 文档：独立 job 生成全量 HTML 文档（含 qtdoc），与二进制构建并行，不占用 build-qt6-config 的 6 小时额度。
+  # Qt6 文档：独立 job 生成全量 HTML 与 QCH 文档（含 qtdoc），与二进制构建并行，不占用 build-qt6-config 的 6 小时额度。
   # 文档由 qdoc 直接解析源码/头文件生成，不依赖已安装前缀；qdoc 需要 libclang（Qt 6.8+ 要求 >= 17），
   # runner 未装 LLVM 时 QT_FEATURE_qdoc 为 OFF，因此这里下载 Qt CI 同款预编译 libclang 20.1.0，
-  # 在独立构建树里只构建 html_docs 目标（Ninja 会自动编译 qdoc 及其依赖的少量 Qt 库）。
+  # 在独立构建树里只构建 html_docs 与 qch_docs 目标（Ninja 会自动编译 qdoc / qhelpgenerator 及其依赖的少量 Qt 库）。
+  # docs_only=true 时只运行本 job（跳过所有二进制构建/打包）；否则仅在 shared-debug-and-release 下与二进制并行。
   build-qt6-docs:
     needs: prepare
-    if: ${{ needs.prepare.outputs.linkage == 'shared-debug-and-release' && needs.prepare.outputs.qt6_targets != '[]' }}
+    if: ${{ (needs.prepare.outputs.docs_only == 'true' || needs.prepare.outputs.linkage == 'shared-debug-and-release') && needs.prepare.outputs.qt6_targets != '[]' }}
     name: ${{ matrix.target }} / docs
     strategy:
       fail-fast: false
@@ -411,7 +431,7 @@ jobs:
           Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
           Write-Output "libclang 就绪: $dest"
 
-      - name: Configure / build Qt 6 HTML docs
+      - name: Configure / build Qt 6 HTML + QCH docs
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -448,8 +468,9 @@ jobs:
               throw 'QDoc 未启用：CMakeCache 缺少 QT_FEATURE_qdoc=ON（检查 LLVM_INSTALL_DIR / libclang 版本）'
             }
             Write-Output 'QDoc 已启用（QT_FEATURE_qdoc=ON）'
-            & cmake --build . --target html_docs --parallel
-            if ($LASTEXITCODE -ne 0) { throw 'Qt6 文档生成失败（html_docs）' }
+            # qch_docs 会用 qhelpgenerator 把各模块的 .qhp 转成 .qch；它依赖 generate_docs，与 html_docs 共用同一次 HTML 生成
+            & cmake --build . --target html_docs qch_docs --parallel
+            if ($LASTEXITCODE -ne 0) { throw 'Qt6 文档生成失败（html_docs / qch_docs）' }
           } finally {
             Pop-Location
             $global:LASTEXITCODE = 0
@@ -458,6 +479,15 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $docRoot 'qtdoc\index.html'))) {
             throw "文档产物缺失: $docRoot\qtdoc\index.html"
           }
+          # .qch 由 qhelpgenerator 输出到构建树的 doc\ 根目录（与各模块 HTML 子目录并列）
+          $qchFiles = @(Get-ChildItem -LiteralPath $docRoot -Filter '*.qch' -File -ErrorAction SilentlyContinue)
+          if ($qchFiles.Count -eq 0) {
+            throw "QCH 文档缺失: $docRoot\*.qch（qch_docs 未生成任何 qch）"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $docRoot 'qtdoc.qch'))) {
+            throw "QCH 文档缺失: $docRoot\qtdoc.qch"
+          }
+          Write-Output "QCH 文件数: $($qchFiles.Count)（合计 $([math]::Round((($qchFiles | Measure-Object Length -Sum).Sum)/1MB, 1)) MB）"
           Get-ChildItem -LiteralPath $docRoot -Directory | Select-Object -ExpandProperty Name | Sort-Object | Write-Output
 
       - name: Free disk space before packaging
@@ -500,7 +530,7 @@ jobs:
             "Qt version: $env:QT_VERSION",
             "Target: $env:COMPILER",
             "Toolchain: $env:TOOLCHAIN",
-            "Docs: html_docs (all enabled modules, including qtdoc)",
+            "Docs: html_docs + qch_docs (all enabled modules, including qtdoc)",
             "Configure: $(Get-Content "$env:WORK_ROOT\docs-configure-command.txt" -Raw)"
           )
           $info | Out-File -FilePath (Join-Path $env:DOCS_OUT 'BUILD-INFO.txt') -Encoding utf8
@@ -521,7 +551,7 @@ jobs:
           if ($freeGB -lt ($srcGB * 0.8 + 2)) {
             throw "D: 可用空间不足（文档目录 ${srcGB} GB，可用 ${freeGB} GB），无法创建压缩包"
           }
-          # 单层 7z：在 docs-output 目录内打包相对路径，解压即得 doc\ 与 BUILD-INFO.txt
+          # 单层 7z：在 docs-output 目录内打包相对路径，解压即得 doc\（HTML 子目录 + 根目录 *.qch）与 BUILD-INFO.txt
           Push-Location $env:DOCS_OUT
           try {
             & 7z a -t7z -mx=5 $archive 'doc' 'BUILD-INFO.txt'
@@ -552,7 +582,7 @@ jobs:
     needs: prepare
     # Qt6 的 shared-debug-and-release 由上面的 build-qt6-config + package-qt6 两个并行 job 完成；
     # 这里只跑 prepare 计算出的 legacy 组合（Qt5 全部 + 所有 static-release）。
-    if: ${{ needs.prepare.outputs.legacy_matrix != '[]' }}
+    if: ${{ needs.prepare.outputs.docs_only != 'true' && needs.prepare.outputs.legacy_matrix != '[]' }}
     name: ${{ matrix.target }} / ${{ needs.prepare.outputs.linkage }}
     strategy:
       fail-fast: false
